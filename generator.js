@@ -220,6 +220,135 @@ function calculateHLD(hand, fitSuit) {
     return hcp + distPoints;
 }
 
+// Points Kaplan & Rubens (K&R), portage fidèle de la fonction cccc() du code source C original
+// (knrsource.c, "Kaplan and Rubens' Complex Computer Count"). hcval : A=4,K=3,Q=2,J=1 (= HONORS
+// ci-dessus). hc321 : A=3,K=2,Q=1,J=0 (seuls As/Roi/Dame comptent dans le décompte "321").
+const HC321 = { 'A': 3, 'K': 2, 'Q': 1 };
+
+// Équivalent de ifhold(hand, rank, suit) en C : la main détient-elle cette carte dans cette couleur ?
+function handHolds(hand, suit, rank) {
+    return hand[suit].includes(rank);
+}
+
+function calculateKR(hand) {
+    const shape = {};
+    for (const suit of SUITS) shape[suit] = hand[suit].length;
+
+    // 321 count pour As/Roi/Dame
+    let p = 0;
+    for (const suit of SUITS) {
+        for (const card of hand[suit]) {
+            p += HC321[card] || 0;
+        }
+    }
+
+    // Facteur de longueur : hcval(carte) * longueur de sa couleur, sommé sur toute la main
+    let p2 = 0;
+    for (const suit of SUITS) {
+        for (const card of hand[suit]) {
+            p2 += (HONORS[card] || 0) * shape[suit];
+        }
+    }
+
+    // Bonus couleur longue à qui il manque Dame et/ou Valet (honneurs bas inutiles)
+    for (const suit of SUITS) {
+        const len = shape[suit];
+        if (len === 7) {
+            if (!handHolds(hand, suit, 'Q') || !handHolds(hand, suit, 'J')) p2 += 7;
+        }
+        if (len === 8) {
+            if (!handHolds(hand, suit, 'Q')) p2 += 16;
+            else if (!handHolds(hand, suit, 'J')) p2 += 8;
+        }
+        if (len > 8) {
+            if (!handHolds(hand, suit, 'Q')) p2 += 2 * len;
+            if (!handHolds(hand, suit, 'J')) p2 += len;
+        }
+    }
+
+    // Ajustements de longueur pour dizaines et neuvaines
+    for (const suit of SUITS) {
+        const len = shape[suit];
+        if (handHolds(hand, suit, 'T')) {
+            if (len > 6) {
+                p2 += 0.5 * len;
+            } else {
+                let j = 0;
+                j += handHolds(hand, suit, 'A') ? 1 : 0;
+                j += handHolds(hand, suit, 'K') ? 1 : 0;
+                j += handHolds(hand, suit, 'Q') ? 1 : 0;
+                if (j >= 2 || handHolds(hand, suit, 'J')) p2 += len;
+                else p2 += 0.5 * len;
+            }
+        }
+        if (handHolds(hand, suit, '9') && len <= 6) {
+            let j = 0;
+            j += handHolds(hand, suit, 'A') ? 1 : 0;
+            j += handHolds(hand, suit, 'K') ? 1 : 0;
+            j += handHolds(hand, suit, 'Q') ? 1 : 0;
+            if (j >= 2 || handHolds(hand, suit, 'T') || handHolds(hand, suit, '8')) p2 += 0.5 * len;
+        }
+    }
+
+    // Points de distribution (chicane=3, singleton=2, doubleton=1 ; 1er doubleton non compté)
+    let s = 0;
+    for (const suit of SUITS) {
+        const len = shape[suit];
+        if (len === 0) s += 3;
+        else if (len === 1) s += 2;
+        else if (len === 2) s += 1;
+    }
+    if (s !== 0) s -= 1;
+
+    // Rois secs, dames courtes/longues non accompagnées
+    for (const suit of SUITS) {
+        const len = shape[suit];
+        if (handHolds(hand, suit, 'K') && len === 1) p -= 1.5;
+        if (handHolds(hand, suit, 'Q') && len < 3) {
+            p -= 1;
+            if (handHolds(hand, suit, 'A') || handHolds(hand, suit, 'K')) p += 0.5;
+            else if (len === 2) p += 0.25;
+        }
+        if (handHolds(hand, suit, 'Q') && len >= 3) {
+            if (!handHolds(hand, suit, 'A') && !handHolds(hand, suit, 'K')) p -= 0.25;
+        }
+    }
+
+    // Valets et dizaines valorisés selon les honneurs supérieurs présents dans la couleur
+    let p3 = 0;
+    for (const suit of SUITS) {
+        if (handHolds(hand, suit, 'J')) {
+            let j = 0;
+            j += handHolds(hand, suit, 'A') ? 1 : 0;
+            j += handHolds(hand, suit, 'K') ? 1 : 0;
+            j += handHolds(hand, suit, 'Q') ? 1 : 0;
+            if (j === 2) p3 += 0.5;
+            if (j === 1) p3 += 0.25;
+        }
+        if (handHolds(hand, suit, 'T')) {
+            let j = 0;
+            j += handHolds(hand, suit, 'A') ? 1 : 0;
+            j += handHolds(hand, suit, 'K') ? 1 : 0;
+            j += handHolds(hand, suit, 'Q') ? 1 : 0;
+            j += handHolds(hand, suit, 'J') ? 1 : 0;
+            if (j === 2) p3 += 0.25;
+            if (j === 1 && handHolds(hand, suit, '9')) p3 += 0.25;
+        }
+    }
+
+    // Malus -0.5 pour une main plate 4-3-3-3
+    const sortedShape = SUITS.map(s => shape[s]).sort((a, b) => b - a);
+    const d = (sortedShape[3] === 3) ? 0.5 : 0;
+
+    return p + p2 / 10 + p3 + s - d;
+}
+
+// Delta K&R - HCP : mesure à quel point une main "vaut mieux" (ou moins bien) en points K&R
+// qu'en HCP classiques, ex: main riche en honneurs concentrés / longueurs bien composées.
+function calculateKRDelta(hand) {
+    return calculateKR(hand) - calculateHCP(hand);
+}
+
 function getDistribution(hand) {
     const lengths = SUITS.map(suit => hand[suit].length).sort((a, b) => b - a);
     return lengths.join('');
@@ -590,6 +719,16 @@ function checkConstraint(deal, constraint) {
                 }
             }
         }
+
+        // Delta K&R - HCP de la ligne : somme des deltas individuels des deux mains, sur le même
+        // principe que le total HCP/HL ci-dessus. Indépendant du pointType choisi (le delta se
+        // mesure toujours par rapport au HCP standard).
+        if (constraint.krDelta) {
+            const totalDelta = positions.reduce((sum, pos) => sum + calculateKRDelta(deal[pos]), 0);
+            if (!checkPointsInRange(totalDelta, constraint.krDelta)) {
+                return false;
+            }
+        }
         
         if (constraint.fits) {
             for (const [suit, range] of Object.entries(constraint.fits)) {
@@ -667,6 +806,16 @@ function checkConstraint(deal, constraint) {
     
     if (!matchesDistribution(hand, constraint.distributions, constraint.suits, constraint.excludeDistributions)) {
         return false;
+    }
+
+    // Delta K&R - HCP : ex. "3+" veut dire que la main doit valoir au moins 3 points de plus
+    // en K&R qu'en HCP classiques. Indépendant du pointType choisi ci-dessus (le delta se
+    // mesure toujours par rapport au HCP standard).
+    if (constraint.krDelta) {
+        const delta = calculateKRDelta(hand);
+        if (!checkPointsInRange(delta, constraint.krDelta)) {
+            return false;
+        }
     }
 
     // Contraintes relatives entre couleurs, ex: "clubs > diamonds", "clubs >= diamonds"

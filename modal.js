@@ -47,6 +47,13 @@
 function openHandConstraintsModal() {
     const modal = document.getElementById('handConstraintsModal');
     if (modal) {
+        // Si on arrive ici "à froid" (clic direct sur "+ Contraintes de main", pas via Modifier
+        // ni via "+OU" qui préparent déjà pendingEditBackup/pendingOrTarget), on précharge les
+        // contraintes déjà actives dans le scénario courant pour éditer en place plutôt que
+        // d'empiler des doublons potentiellement contradictoires sur une même position.
+        if (!pendingOrTarget && !pendingEditBackup) {
+            loadHandConstraintsGroupIntoForm(activeGroupId);
+        }
         modal.style.display = 'block';
         const focusPos = (pendingOrTarget && pendingOrTarget.type === 'hand') ? pendingOrTarget.position.toLowerCase() : 'n';
         const firstField = document.getElementById(`modal-${focusPos}-hcp`);
@@ -84,6 +91,11 @@ function cancelHandConstraintsModal() {
 function openLineConstraintsModal() {
     const modal = document.getElementById('lineConstraintsModal');
     if (modal) {
+        // Même logique que pour openHandConstraintsModal : préchargement à froid pour éditer
+        // en place plutôt que dupliquer.
+        if (!pendingOrTarget && !pendingEditBackup) {
+            loadLineConstraintsGroupIntoForm(activeGroupId);
+        }
         modal.style.display = 'block';
         const focusLine = (pendingOrTarget && pendingOrTarget.type === 'line') ? pendingOrTarget.line.toLowerCase() : 'ns';
         const firstField = document.getElementById(`line-${focusLine}-hcp`);
@@ -162,6 +174,43 @@ function updateBiddingForm() {
 }
 
 // Parse une plage simple : "12-14", "12 14", "12+", "15-", "12"
+// Valide qu'une chaîne de contrainte numérique (Points, longueur de couleur, fit, delta K&R...)
+// est dans un format reconnu, AVANT sauvegarde. Sans ça, une saisie incomplète ou mal formée
+// (ex: "12 OU" sans deuxième membre, ou "12 15 18" avec un membre en trop) est silencieusement
+// traitée comme "aucune contrainte" par parseRange (ou pire, mal interprétée), sans aucun
+// avertissement pour l'utilisateur — même défaut que celui déjà corrigé pour les distributions.
+// allowNegative : autorise un signe "-" devant un nombre (utilisé uniquement pour le delta K&R,
+// qui peut légitimement être négatif). Une plage négative jointe par un tiret (ex: "-5-2") n'est
+// volontairement pas acceptée : le parseur la confondrait avec une simple plage "5-2" à cause du
+// tiret, donc on préfère demander une syntaxe non ambiguë (espace, valeur seule, ou "+").
+function validateRangeString(value, allowNegative = false) {
+    if (!value || !value.trim()) return { valid: true };
+
+    const segments = value.split(/\s+OU\s+/i).map(s => s.trim());
+    if (segments.some(s => s === '')) {
+        return { valid: false, reason: `"${value.trim()}" est incomplet (un "OU" sans valeur d'un côté ou de l'autre)` };
+    }
+
+    const num = allowNegative ? '-?\\d+' : '\\d+';
+    const patterns = [
+        new RegExp(`^${num}$`),                  // valeur unique : "12" (ou "-3")
+        new RegExp(`^${num}\\+$`),               // minimum : "12+" (ou "-3+")
+        new RegExp(`^\\d+-$`),                   // maximum : "12-" (jamais négatif : "jusqu'à -3" n'a pas de sens ici)
+        new RegExp(`^\\d+\\s*-\\s*\\d+$`),       // plage par tiret : "12-14" (non-négatif uniquement, cf. note ci-dessus)
+        new RegExp(`^${num}\\s+${num}$`)         // plage par espace : "12 14" (ou "-3 5")
+    ];
+
+    for (const seg of segments) {
+        if (patterns.some(p => p.test(seg))) continue;
+        if (allowNegative && /^-\d+\s*-\s*-?\d+$/.test(seg)) {
+            return { valid: false, reason: `"${seg}" : plage négative par tiret non supportée — utilisez un espace (ex: "-3 5"), une valeur seule ou un "+"` };
+        }
+        return { valid: false, reason: `"${seg}" n'est pas reconnu` };
+    }
+
+    return { valid: true };
+}
+
 function parseRange(value, defaultMax) {
     if (!value || value.trim() === '') {
         return { min: 0, max: defaultMax };
@@ -387,6 +436,15 @@ function parseConstraintValueHCP(value) {
     return parseConstraintRanges(value, 40);
 }
 
+// Delta K&R - HCP : contrairement aux autres champs, une valeur vide signifie "pas de
+// contrainte du tout" (et non "0 à max"), donc on renvoie null plutôt que le range par défaut.
+// Le delta pouvant être négatif, "3+" (>= 3) et "-3+" (>= -3) sont tous deux valides ; une
+// vraie plage négative des deux côtés (ex: "-5--2") n'est pas supportée par le parseur générique.
+function parseConstraintValueKRDelta(value) {
+    if (!value || !value.trim()) return null;
+    return parseConstraintRanges(value, 20);
+}
+
 function saveHandConstraints() {
     const allPositions = ['n', 'e', 's', 'w'];
     const positionNames = { 'n': 'N', 'e': 'E', 's': 'S', 'w': 'W' };
@@ -394,6 +452,18 @@ function saveHandConstraints() {
     // Si on ajoute une variante OU pour une position précise, on ne traite que celle-ci
     const isAddingOrVariant = pendingOrTarget && pendingOrTarget.type === 'hand';
     const positions = isAddingOrVariant ? [pendingOrTarget.position.toLowerCase()] : allPositions;
+
+    // Si on est en train de réenregistrer des contraintes retirées pour édition (via "Modifier"
+    // ou via le préchargement à froid du bouton "+"), on garde une référence par position vers
+    // la contrainte d'origine : ça permet de reporter des métadonnées qui n'ont pas de champ
+    // dans ce formulaire (ex: l'étiquette "Séquence ... - Ouvreur" créée par le générateur de
+    // séquences) au lieu de les perdre silencieusement à la sauvegarde.
+    const originalByPosition = {};
+    if (pendingEditBackup && pendingEditBackup.type === 'hand') {
+        for (const sc of pendingEditBackup.constraints) {
+            originalByPosition[sc.position] = sc;
+        }
+    }
     
     // Valider la syntaxe des distributions avant toute création de contrainte
     const invalidByPos = [];
@@ -406,7 +476,23 @@ function saveHandConstraints() {
         alert(`⚠️ Distribution non reconnue :\n\n${invalidByPos.join('\n')}\n\nFormats acceptés : 5431, 55xx, 6+, 54+, M5, M5+, M44, M54+, M5m4, ...`);
         return;
     }
-    
+
+    // Valider la syntaxe des champs numériques (Points, delta K&R, longueurs de couleur) avant
+    // toute création de contrainte — même logique que pour les distributions ci-dessus.
+    const rangeFieldsToCheck = positions.flatMap(pos => [
+        { id: `modal-${pos}-hcp`, label: `${positionNames[pos]} (Points)`, allowNegative: false },
+        { id: `modal-${pos}-krdelta`, label: `${positionNames[pos]} (Delta K&R)`, allowNegative: true },
+        { id: `modal-${pos}-spades`, label: `${positionNames[pos]} (♠)`, allowNegative: false },
+        { id: `modal-${pos}-hearts`, label: `${positionNames[pos]} (♥)`, allowNegative: false },
+        { id: `modal-${pos}-diamonds`, label: `${positionNames[pos]} (♦)`, allowNegative: false },
+        { id: `modal-${pos}-clubs`, label: `${positionNames[pos]} (♣)`, allowNegative: false }
+    ]);
+    const rangeErrors = collectRangeErrors(rangeFieldsToCheck);
+    if (rangeErrors.length > 0) {
+        alert(`⚠️ Valeur non reconnue :\n\n${rangeErrors.join('\n')}\n\nFormats acceptés : 12, 12-14, 12+, 15-, 12 OU 18+, ...`);
+        return;
+    }
+
     for (const pos of positions) {
         const pointType = document.querySelector(`input[name="hand-${pos}-pointType"]:checked`)?.value || 'hcp';
         const spades = document.getElementById(`modal-${pos}-spades`).value;
@@ -414,9 +500,10 @@ function saveHandConstraints() {
         const diamonds = document.getElementById(`modal-${pos}-diamonds`).value;
         const clubs = document.getElementById(`modal-${pos}-clubs`).value;
         const hcp = document.getElementById(`modal-${pos}-hcp`).value;
+        const krdelta = document.getElementById(`modal-${pos}-krdelta`).value;
         const dist = document.getElementById(`modal-${pos}-dist`).value;
         
-        if (spades || hearts || diamonds || clubs || hcp || dist) {
+        if (spades || hearts || diamonds || clubs || hcp || krdelta || dist) {
             const constraint = {
                 id: Date.now() + Math.random(),
                 type: 'hand',
@@ -425,6 +512,7 @@ function saveHandConstraints() {
                 groupId: activeGroupId,
                 pointType: pointType,
                 hcp: parseConstraintValueHCP(hcp),
+                krDelta: parseConstraintValueKRDelta(krdelta),
                 suits: {
                     SPADES: parseConstraintValue(spades),
                     HEARTS: parseConstraintValue(hearts),
@@ -433,6 +521,11 @@ function saveHandConstraints() {
                 },
                 distributions: dist.trim()
             };
+            const original = originalByPosition[positionNames[pos]];
+            if (original && original.biddingSequence) {
+                constraint.biddingSequence = original.biddingSequence;
+                constraint.biddingRole = original.biddingRole;
+            }
             constraints.push(constraint);
         } else if (isAddingOrVariant) {
             alert('Veuillez remplir au moins un champ pour créer la variante OU.');
@@ -449,6 +542,7 @@ function saveHandConstraints() {
         document.getElementById(`modal-${pos}-diamonds`).value = '';
         document.getElementById(`modal-${pos}-clubs`).value = '';
         document.getElementById(`modal-${pos}-hcp`).value = '';
+        document.getElementById(`modal-${pos}-krdelta`).value = '';
         document.getElementById(`modal-${pos}-dist`).value = '';
         const hcpRadio = document.querySelector(`input[name="hand-${pos}-pointType"][value="hcp"]`);
         if (hcpRadio) hcpRadio.checked = true;
@@ -477,10 +571,27 @@ function saveLineConstraints() {
     
     const isAddingOrVariant = pendingOrTarget && pendingOrTarget.type === 'line';
     const lines = isAddingOrVariant ? [pendingOrTarget.line.toLowerCase()] : allLines;
+
+    // Valider la syntaxe des champs numériques (Points, fits) avant toute création de contrainte
+    const rangeFieldsToCheck = lines.flatMap(line => [
+        { id: `line-${line}-hcp`, label: `${lineNames[line]} (Points)`, allowNegative: false },
+        { id: `line-${line}-krdelta`, label: `${lineNames[line]} (Delta K&R)`, allowNegative: true },
+        { id: `line-${line}-spades-fit`, label: `${lineNames[line]} (fit ♠)`, allowNegative: false },
+        { id: `line-${line}-hearts-fit`, label: `${lineNames[line]} (fit ♥)`, allowNegative: false },
+        { id: `line-${line}-diamonds-fit`, label: `${lineNames[line]} (fit ♦)`, allowNegative: false },
+        { id: `line-${line}-clubs-fit`, label: `${lineNames[line]} (fit ♣)`, allowNegative: false },
+        { id: `line-${line}-any-fit`, label: `${lineNames[line]} (fit n'importe quelle couleur)`, allowNegative: false }
+    ]);
+    const rangeErrors = collectRangeErrors(rangeFieldsToCheck);
+    if (rangeErrors.length > 0) {
+        alert(`⚠️ Valeur non reconnue :\n\n${rangeErrors.join('\n')}\n\nFormats acceptés : 12, 12-14, 12+, 15-, 12 OU 18+, ...`);
+        return;
+    }
     
     for (const line of lines) {
         const pointType = document.querySelector(`input[name="line-${line}-pointType"]:checked`)?.value || 'hcp';
         const hcp = document.getElementById(`line-${line}-hcp`).value;
+        const krdelta = document.getElementById(`line-${line}-krdelta`).value;
         const spadesFit = document.getElementById(`line-${line}-spades-fit`).value;
         const heartsFit = document.getElementById(`line-${line}-hearts-fit`).value;
         const diamondsFit = document.getElementById(`line-${line}-diamonds-fit`).value;
@@ -488,7 +599,7 @@ function saveLineConstraints() {
         const anyFit = document.getElementById(`line-${line}-any-fit`).value;
         const noMajorFit = document.getElementById(`line-${line}-no-major-fit`).checked;
         
-        if (hcp || spadesFit || heartsFit || diamondsFit || clubsFit || anyFit || noMajorFit) {
+        if (hcp || krdelta || spadesFit || heartsFit || diamondsFit || clubsFit || anyFit || noMajorFit) {
             const constraint = {
                 id: Date.now() + Math.random(),
                 type: 'line',
@@ -497,6 +608,7 @@ function saveLineConstraints() {
                 groupId: activeGroupId,
                 pointType: pointType,
                 hcp: parseConstraintValueHCP(hcp),
+                krDelta: parseConstraintValueKRDelta(krdelta),
                 fits: {
                     SPADES: parseConstraintValue(spadesFit),
                     HEARTS: parseConstraintValue(heartsFit),
@@ -518,6 +630,7 @@ function saveLineConstraints() {
     
     for (const line of lines) {
         document.getElementById(`line-${line}-hcp`).value = '';
+        document.getElementById(`line-${line}-krdelta`).value = '';
         document.getElementById(`line-${line}-spades-fit`).value = '';
         document.getElementById(`line-${line}-hearts-fit`).value = '';
         document.getElementById(`line-${line}-diamonds-fit`).value = '';
@@ -614,6 +727,31 @@ function saveBiddingSequence() {
     }
     if (invalidByField.length > 0) {
         alert(`⚠️ Distribution non reconnue :\n\n${invalidByField.join('\n')}\n\nFormats acceptés : 5431, 55xx, 6+, 54+, M5, M5+, M44, M54+, M5m4, ...`);
+        return;
+    }
+
+    // Valider la syntaxe des champs numériques (Points, longueurs de couleur) avant toute
+    // création de contrainte — même logique que pour les distributions ci-dessus.
+    const roleLabels = {
+        bidOpener: 'Ouvreur',
+        bidResponder: 'Répondant',
+        bidOpp1: 'Adversaire 1',
+        bidOpp2: 'Adversaire 2'
+    };
+    const rolesToCheck = ['bidOpener', 'bidResponder'];
+    if (seqType === '4') {
+        rolesToCheck.push('bidOpp1', 'bidOpp2');
+    }
+    const rangeFieldsToCheck = rolesToCheck.flatMap(prefix => [
+        { id: `${prefix}Hcp`, label: `${roleLabels[prefix]} (Points)`, allowNegative: false },
+        { id: `${prefix}Spades`, label: `${roleLabels[prefix]} (♠)`, allowNegative: false },
+        { id: `${prefix}Hearts`, label: `${roleLabels[prefix]} (♥)`, allowNegative: false },
+        { id: `${prefix}Diamonds`, label: `${roleLabels[prefix]} (♦)`, allowNegative: false },
+        { id: `${prefix}Clubs`, label: `${roleLabels[prefix]} (♣)`, allowNegative: false }
+    ]);
+    const rangeErrors = collectRangeErrors(rangeFieldsToCheck);
+    if (rangeErrors.length > 0) {
+        alert(`⚠️ Valeur non reconnue :\n\n${rangeErrors.join('\n')}\n\nFormats acceptés : 12, 12-14, 12+, 15-, 12 OU 18+, ...`);
         return;
     }
     
@@ -992,6 +1130,57 @@ function rangeToInputText(range, defaultMax) {
     return single(range);
 }
 
+// Charge dans le formulaire les contraintes de main déjà actives pour le groupe donné, les
+// retire de la liste (saveHandConstraints() les recréera à la sauvegarde), et permet donc
+// d'éditer en place plutôt que d'empiler des doublons potentiellement contradictoires (ex:
+// HCP 12-14 ET HCP 15+ sur la même position). Si explicitSiblings est fourni (cas d'édition
+// d'une variante OU précise), on charge exactement cette liste au lieu de chercher par groupe.
+// Renvoie true si des contraintes ont été trouvées et chargées, false si le formulaire reste vide.
+function loadHandConstraintsGroupIntoForm(gid, explicitSiblings) {
+    const siblings = explicitSiblings || constraints.filter(x => x.type === 'hand' && x.operator !== 'OR' && (x.groupId || defaultGroupId()) === gid);
+
+    // On repart de champs vides pour éviter qu'une saisie non sauvegardée d'une précédente
+    // ouverture de la modal ne traîne sur une position qu'on ne réédite pas ici.
+    ['n', 'e', 's', 'w'].forEach(pos => {
+        document.getElementById(`modal-${pos}-hcp`).value = '';
+        document.getElementById(`modal-${pos}-krdelta`).value = '';
+        document.getElementById(`modal-${pos}-spades`).value = '';
+        document.getElementById(`modal-${pos}-hearts`).value = '';
+        document.getElementById(`modal-${pos}-diamonds`).value = '';
+        document.getElementById(`modal-${pos}-clubs`).value = '';
+        document.getElementById(`modal-${pos}-dist`).value = '';
+        const hcpRadio = document.querySelector(`input[name="hand-${pos}-pointType"][value="hcp"]`);
+        if (hcpRadio) hcpRadio.checked = true;
+    });
+
+    if (siblings.length === 0) return false;
+
+    siblings.forEach(sc => {
+        const pos = sc.position.toLowerCase();
+        document.getElementById(`modal-${pos}-hcp`).value = rangeToInputText(sc.hcp, 40);
+        document.getElementById(`modal-${pos}-krdelta`).value = sc.krDelta ? rangeToInputText(sc.krDelta, 20) : '';
+        document.getElementById(`modal-${pos}-spades`).value = rangeToInputText(sc.suits.SPADES, 13);
+        document.getElementById(`modal-${pos}-hearts`).value = rangeToInputText(sc.suits.HEARTS, 13);
+        document.getElementById(`modal-${pos}-diamonds`).value = rangeToInputText(sc.suits.DIAMONDS, 13);
+        document.getElementById(`modal-${pos}-clubs`).value = rangeToInputText(sc.suits.CLUBS, 13);
+        document.getElementById(`modal-${pos}-dist`).value = sc.distributions || '';
+
+        const pointTypeRadio = document.querySelector(`input[name="hand-${pos}-pointType"][value="${sc.pointType}"]`);
+        if (pointTypeRadio) pointTypeRadio.checked = true;
+    });
+
+    // On garde une copie de TOUTES les contraintes retirées pour pouvoir les restaurer si
+    // l'utilisateur annule au lieu de sauvegarder
+    pendingEditBackup = { type: 'hand', constraints: siblings };
+
+    // Supprime les anciennes contraintes : saveHandConstraints() en recréera à leur place
+    // (une par position encore renseignée dans le formulaire au moment de la sauvegarde)
+    const idsToRemove = new Set(siblings.map(sc => sc.id));
+    constraints = constraints.filter(x => !idsToRemove.has(x.id));
+    renderConstraints();
+    return true;
+}
+
 // Préremplit la modal de contrainte de main pour édition. Pour une contrainte "de base" (pas
 // une variante OU), on réédite TOUTES les positions du même bloc en une fois — c'est comme ça
 // qu'elles ont été créées à l'origine (un seul passage dans "Contraintes de main" remplissant
@@ -1004,70 +1193,29 @@ function editHandConstraint(id) {
 
     const isOrVariant = c.operator === 'OR';
     const gid = c.groupId || defaultGroupId();
-    const siblings = isOrVariant
-        ? [c]
-        : constraints.filter(x => x.type === 'hand' && x.operator !== 'OR' && (x.groupId || defaultGroupId()) === gid);
-
-    // On repart de champs vides pour éviter qu'une saisie non sauvegardée d'une précédente
-    // ouverture de la modal ne traîne sur une position qu'on ne réédite pas ici.
-    ['n', 'e', 's', 'w'].forEach(pos => {
-        document.getElementById(`modal-${pos}-hcp`).value = '';
-        document.getElementById(`modal-${pos}-spades`).value = '';
-        document.getElementById(`modal-${pos}-hearts`).value = '';
-        document.getElementById(`modal-${pos}-diamonds`).value = '';
-        document.getElementById(`modal-${pos}-clubs`).value = '';
-        document.getElementById(`modal-${pos}-dist`).value = '';
-        const hcpRadio = document.querySelector(`input[name="hand-${pos}-pointType"][value="hcp"]`);
-        if (hcpRadio) hcpRadio.checked = true;
-    });
-
-    siblings.forEach(sc => {
-        const pos = sc.position.toLowerCase();
-        document.getElementById(`modal-${pos}-hcp`).value = rangeToInputText(sc.hcp, 40);
-        document.getElementById(`modal-${pos}-spades`).value = rangeToInputText(sc.suits.SPADES, 13);
-        document.getElementById(`modal-${pos}-hearts`).value = rangeToInputText(sc.suits.HEARTS, 13);
-        document.getElementById(`modal-${pos}-diamonds`).value = rangeToInputText(sc.suits.DIAMONDS, 13);
-        document.getElementById(`modal-${pos}-clubs`).value = rangeToInputText(sc.suits.CLUBS, 13);
-        document.getElementById(`modal-${pos}-dist`).value = sc.distributions || '';
-
-        const pointTypeRadio = document.querySelector(`input[name="hand-${pos}-pointType"][value="${sc.pointType}"]`);
-        if (pointTypeRadio) pointTypeRadio.checked = true;
-    });
 
     // Si la contrainte d'origine était une variante OU, on préserve ce statut pour la ressauvegarde
     pendingOrTarget = isOrVariant ? { type: 'hand', position: c.position } : null;
-    
-    // On garde une copie de TOUTES les contraintes retirées pour pouvoir les restaurer si
-    // l'utilisateur annule au lieu de sauvegarder
-    pendingEditBackup = { type: 'hand', constraints: siblings };
-    
+
     // La contrainte réédite doit se resauvegarder dans son bloc d'origine, pas dans le bloc
     // actuellement actif si l'utilisateur a changé d'onglet entre-temps.
     activeGroupId = gid;
-    
-    // Supprime les anciennes contraintes : saveHandConstraints() en recréera à leur place
-    // (une par position encore renseignée dans le formulaire au moment de la sauvegarde)
-    const idsToRemove = new Set(siblings.map(sc => sc.id));
-    constraints = constraints.filter(x => !idsToRemove.has(x.id));
-    renderConstraints();
-    
+
+    loadHandConstraintsGroupIntoForm(gid, isOrVariant ? [c] : null);
+
     openHandConstraintsModal();
 }
 
-// Préremplit la modal de contrainte de ligne pour édition. Même logique que editHandConstraint :
-// réédite NS et EO ensemble si les deux existent dans le même bloc (hors variantes OU, éditées seules).
-function editLineConstraint(id) {
-    const c = constraints.find(x => x.id === id);
-    if (!c || c.type !== 'line') return;
-
-    const isOrVariant = c.operator === 'OR';
-    const gid = c.groupId || defaultGroupId();
-    const siblings = isOrVariant
-        ? [c]
-        : constraints.filter(x => x.type === 'line' && x.operator !== 'OR' && (x.groupId || defaultGroupId()) === gid);
+// Charge dans le formulaire les contraintes de ligne déjà actives pour le groupe donné, les
+// retire de la liste (saveLineConstraints() les recréera à la sauvegarde), et permet donc
+// d'éditer en place plutôt que d'empiler des doublons potentiellement contradictoires.
+// Renvoie true si des contraintes ont été trouvées et chargées, false si le formulaire reste vide.
+function loadLineConstraintsGroupIntoForm(gid, explicitSiblings) {
+    const siblings = explicitSiblings || constraints.filter(x => x.type === 'line' && x.operator !== 'OR' && (x.groupId || defaultGroupId()) === gid);
 
     ['ns', 'ew'].forEach(line => {
         document.getElementById(`line-${line}-hcp`).value = '';
+        document.getElementById(`line-${line}-krdelta`).value = '';
         document.getElementById(`line-${line}-spades-fit`).value = '';
         document.getElementById(`line-${line}-hearts-fit`).value = '';
         document.getElementById(`line-${line}-diamonds-fit`).value = '';
@@ -1079,9 +1227,12 @@ function editLineConstraint(id) {
         if (hcpRadio) hcpRadio.checked = true;
     });
 
+    if (siblings.length === 0) return false;
+
     siblings.forEach(sc => {
         const line = sc.line.toLowerCase();
         document.getElementById(`line-${line}-hcp`).value = rangeToInputText(sc.hcp, 40);
+        document.getElementById(`line-${line}-krdelta`).value = sc.krDelta ? rangeToInputText(sc.krDelta, 20) : '';
         document.getElementById(`line-${line}-spades-fit`).value = rangeToInputText(sc.fits.SPADES, 13);
         document.getElementById(`line-${line}-hearts-fit`).value = rangeToInputText(sc.fits.HEARTS, 13);
         document.getElementById(`line-${line}-diamonds-fit`).value = rangeToInputText(sc.fits.DIAMONDS, 13);
@@ -1093,23 +1244,32 @@ function editLineConstraint(id) {
         const pointTypeRadio = document.querySelector(`input[name="line-${line}-pointType"][value="${sc.pointType}"]`);
         if (pointTypeRadio) pointTypeRadio.checked = true;
     });
-    
-    // Si la contrainte d'origine était une variante OU, on préserve ce statut pour la ressauvegarde
-    pendingOrTarget = isOrVariant ? { type: 'line', line: c.line } : null;
-    
-    // On garde une copie de TOUTES les contraintes retirées pour pouvoir les restaurer si
-    // l'utilisateur annule au lieu de sauvegarder
+
     pendingEditBackup = { type: 'line', constraints: siblings };
-    
-    // La contrainte réédite doit se resauvegarder dans son bloc d'origine, pas dans le bloc
-    // actuellement actif si l'utilisateur a changé d'onglet entre-temps.
-    activeGroupId = gid;
-    
-    // Supprime les anciennes contraintes : saveLineConstraints() en recréera à leur place
     const idsToRemove = new Set(siblings.map(sc => sc.id));
     constraints = constraints.filter(x => !idsToRemove.has(x.id));
     renderConstraints();
-    
+    return true;
+}
+
+// Préremplit la modal de contrainte de ligne pour édition. Même logique que editHandConstraint :
+// réédite NS et EO ensemble si les deux existent dans le même bloc (hors variantes OU, éditées seules).
+function editLineConstraint(id) {
+    const c = constraints.find(x => x.id === id);
+    if (!c || c.type !== 'line') return;
+
+    const isOrVariant = c.operator === 'OR';
+    const gid = c.groupId || defaultGroupId();
+
+    // Si la contrainte d'origine était une variante OU, on préserve ce statut pour la ressauvegarde
+    pendingOrTarget = isOrVariant ? { type: 'line', line: c.line } : null;
+
+    // La contrainte réédite doit se resauvegarder dans son bloc d'origine, pas dans le bloc
+    // actuellement actif si l'utilisateur a changé d'onglet entre-temps.
+    activeGroupId = gid;
+
+    loadLineConstraintsGroupIntoForm(gid, isOrVariant ? [c] : null);
+
     openLineConstraintsModal();
 }
 
@@ -1132,12 +1292,15 @@ function isRangeActive(range, defaultMax) {
 
 function getConstraintText(c) {
     if (c.type === 'line') {
-        const lineName = c.line === 'NS' ? 'Nord-Sud' : 'Est-Ouest';
         const pointTypeLabel = c.pointType === 'hl' ? 'HL' : 'HCP';
-        let parts = [`Ligne ${lineName} (${pointTypeLabel})`];
+        let parts = [];
         
         if (c.hcp && isRangeActive(c.hcp, 40)) {
             parts.push(`${pointTypeLabel}: ${formatRangeValue(c.hcp, 40)}`);
+        }
+
+        if (c.krDelta) {
+            parts.push(`Δ K&R: ${formatRangeValue(c.krDelta, 20)}`);
         }
         
         if (c.fits) {
@@ -1182,6 +1345,10 @@ function getConstraintText(c) {
     
     if (isRangeActive(c.hcp, 40)) {
         parts.push(`${pointTypeLabel}: ${formatRangeValue(c.hcp, 40)}`);
+    }
+
+    if (c.krDelta) {
+        parts.push(`Δ K&R: ${formatRangeValue(c.krDelta, 20)}`);
     }
     
     const suitParts = [];
@@ -1239,34 +1406,36 @@ function buildConstraintSummaryParts(items) {
                 }).filter(Boolean);
                 return `<strong>${g.label}</strong> : ${branches.join(' <em style="color:#e67e22">ou</em> ')}`;
             }
-            const txt = getConstraintText(c).replace(/^Ligne (Nord-Sud|Est-Ouest) \([^)]+\) • /, '');
+            const txt = getConstraintText(c);
             return `<strong>${g.label}</strong> : ${txt}`;
         } else {
-            // Pour les groupes OR, extraire juste les valeurs en évitant de répéter le préfixe (ex: "HCP: 12 ou 18" au lieu de "HCP: 12 ou HCP: 18")
+            // Groupe OU : extraire juste les valeurs en évitant de répéter le préfixe (ex:
+            // "HCP: 12 ou 18" au lieu de "HCP: 12 ou HCP: 18") quand toutes les variantes ne
+            // diffèrent que par les points. Sinon, on liste le texte complet de chaque variante
+            // via getConstraintText, qui gère aussi bien les contraintes de main (c.suits) que
+            // de ligne (c.fits) — condition indispensable ici : les deux types de contraintes
+            // peuvent se retrouver dans un groupe OU (ex: variante sur la Ligne Nord-Sud).
             const pointTypeLabel = g.items[0].pointType === 'hcp' ? 'HCP' : (g.items[0].pointType === 'hl' ? 'HL' : 'HLD');
             const hcpValues = g.items.map(c => {
                 const hcpActive = isRangeActive(c.hcp, 40);
                 return hcpActive ? formatRangeValue(c.hcp, 40) : null;
             }).filter(Boolean);
 
-            const variantTexts = g.items.map((c, i) => {
-                const hcpActive = isRangeActive(c.hcp, 40);
-                const hcpStr = hcpActive ? formatRangeValue(c.hcp, 40) : '';
-                const suitStr = Object.entries(c.suits).filter(([, r]) => isRangeActive(r, 13))
-                    .map(([s, r]) => `${SUIT_SYMBOLS[s]}${formatRangeValue(r, 13)}`).join(' ');
-                return [hcpStr, suitStr].filter(Boolean).join(' ');
-            });
+            const hasOtherCriteria = (c) => {
+                const rangeFields = c.type === 'line' ? c.fits : c.suits;
+                const hasRangeCriteria = Object.entries(rangeFields || {}).some(([, r]) => isRangeActive(r, 13));
+                const hasExtra = c.type === 'line' ? !!c.noMajorFit : !!(c.distributions && c.distributions.trim());
+                return hasRangeCriteria || hasExtra || !!c.krDelta;
+            };
 
             // Si toutes les variantes ne diffèrent que par les points, condenser : "HCP: 12 ou 18"
-            const allOnlyHcp = g.items.every(c => {
-                return isRangeActive(c.hcp, 40) && !Object.entries(c.suits).some(([, r]) => isRangeActive(r, 13));
-            });
+            const allOnlyHcp = g.items.every(c => isRangeActive(c.hcp, 40) && !hasOtherCriteria(c));
 
             let summary;
             if (allOnlyHcp && hcpValues.length > 1) {
                 summary = `${pointTypeLabel}: ${hcpValues.join(' <em style="color:#e67e22">ou</em> ')}`;
             } else {
-                summary = variantTexts.join(' <em style="color:#e67e22">ou</em> ');
+                summary = g.items.map(c => getConstraintText(c)).join(' <em style="color:#e67e22">ou</em> ');
             }
             return `<strong>${g.label}</strong> : ${summary}`;
         }
@@ -1321,7 +1490,8 @@ function positionLabel(c) {
 function buildConstraintItemsHTML(items) {
     const orGroups = {}; // groupKey -> [constraints]
     const orGroupOrder = []; // ordre d'apparition des groupes dans le tableau d'origine
-    const andConstraints = []; // {constraint, originalIndex}
+    const andHandItems = []; // {c, originalIndex} - contraintes de main non-OU
+    const andLineItems = []; // {c, originalIndex} - contraintes de ligne non-OU
 
     items.forEach((c, i) => {
         if (c.operator === 'OR') {
@@ -1331,43 +1501,100 @@ function buildConstraintItemsHTML(items) {
                 orGroupOrder.push({ key, firstIndex: i });
             }
             orGroups[key].push(c);
+        } else if (c.type === 'line') {
+            andLineItems.push({ c, originalIndex: i });
         } else {
-            andConstraints.push({ c, originalIndex: i });
+            andHandItems.push({ c, originalIndex: i });
         }
     });
 
-    // Reconstruire l'ordre d'affichage : intercaler groupes OU et contraintes AND
-    // selon leur position relative dans le tableau d'origine
-    const renderItems = []; // chaque item est soit {type:'and', c} soit {type:'orGroup', key, members}
+    // Reconstruire l'ordre d'affichage : intercaler groupes OU et blocs ET selon leur position
+    // relative dans le tableau d'origine. Les contraintes ET de main (resp. de ligne) sont
+    // regroupées en UN SEUL bloc visuel avec un UNIQUE bouton "Modifier" : c'est fidèle à ce
+    // que fait réellement editHandConstraint/editLineConstraint, qui recharge TOUJOURS toutes
+    // les positions non-OU du même scénario ensemble, quel que soit le bouton "Modifier" cliqué
+    // (elles étaient donc déjà un seul et même "objet éditable", même si créées en plusieurs
+    // fois). Avoir un bouton par position laissait croire à tort qu'elles s'éditaient
+    // indépendamment. "Supprimer" (et "OU" pour démarrer une alternative) restent en revanche
+    // individuels par position, puisque ces actions-là s'appliquent bien à une seule contrainte.
+    const renderItems = []; // {type:'andGroup', kind, items, firstIndex} ou {type:'orGroup', key, members, firstIndex}
 
     orGroupOrder.forEach(g => {
         renderItems.push({ type: 'orGroup', key: g.key, members: orGroups[g.key], firstIndex: g.firstIndex });
     });
-    andConstraints.forEach(({ c, originalIndex }) => {
-        renderItems.push({ type: 'and', c, firstIndex: originalIndex });
-    });
+    if (andHandItems.length > 0) {
+        renderItems.push({ type: 'andGroup', kind: 'hand', items: andHandItems, firstIndex: Math.min(...andHandItems.map(x => x.originalIndex)) });
+    }
+    if (andLineItems.length > 0) {
+        renderItems.push({ type: 'andGroup', kind: 'line', items: andLineItems, firstIndex: Math.min(...andLineItems.map(x => x.originalIndex)) });
+    }
 
-    // Trier par première apparition dans le tableau original
-    renderItems.sort((a, b) => a.firstIndex - b.firstIndex);
+    // Ordre d'affichage : toujours les blocs FIXES (ET, sans alternative) en premier — lignes
+    // avant mains —, puis les groupes ALTERNATIFS (OU) en dessous, quel que soit l'ordre dans
+    // lequel les contraintes ont été saisies. On veut voir d'un coup d'œil "ce qui ne varie
+    // jamais" avant "ce qui varie", plutôt qu'un ordre chronologique de saisie qui n'a pas de
+    // sens fonctionnel. Au sein d'une même catégorie (ex: plusieurs groupes OU), on conserve
+    // l'ordre relatif de saisie.
+    const categoryRank = (item) => {
+        if (item.type === 'andGroup') return item.kind === 'line' ? 0 : 1;
+        return 2; // orGroup
+    };
+    renderItems.sort((a, b) => {
+        const ra = categoryRank(a), rb = categoryRank(b);
+        return ra !== rb ? ra - rb : a.firstIndex - b.firstIndex;
+    });
 
     let html = '';
 
     renderItems.forEach(item => {
-        if (item.type === 'and') {
-            const c = item.c;
-            const editFn = c.type === 'line' ? 'editLineConstraint' : 'editHandConstraint';
-            const orVariantFn = c.type === 'line' ? 'addOrVariantLine' : 'addOrVariantHand';
-            html += `
-                <div class="constraint-item">
-                    <div class="constraint-header">
-                        <span class="constraint-position">${positionLabel(c)}</span>
-                        <div>
-                            <button class="btn btn-secondary" onclick="${orVariantFn}(${c.id})">🔀 OU</button>
-                            <button class="btn btn-secondary" onclick="${editFn}(${c.id})">✏️ Modifier</button>
-                            <button class="btn btn-danger" onclick="removeConstraint(${c.id})">✕ Supprimer</button>
+        if (item.type === 'andGroup') {
+            const editFn = item.kind === 'line' ? 'editLineConstraint' : 'editHandConstraint';
+            const orVariantFn = item.kind === 'line' ? 'addOrVariantLine' : 'addOrVariantHand';
+            const multi = item.items.length > 1;
+            const firstId = item.items[0].c.id;
+
+            if (!multi) {
+                // Un seul élément dans ce bloc : pas de raison d'avoir une ligne d'en-tête séparée
+                // qui répète le même nom de position/ligne — tout tient sur UNE seule ligne
+                // (nom + détails à gauche, tous les boutons à droite), sans duplication.
+                const c = item.items[0].c;
+                html += `
+                    <div class="constraint-item">
+                        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+                            <div style="display:flex; align-items:baseline; gap:8px; flex-wrap:wrap;">
+                                <span class="constraint-position" style="font-size: 16px;">${positionLabel(c)}</span>
+                                <span class="constraint-details">${getConstraintText(c)}</span>
+                            </div>
+                            <div style="display:flex; gap:6px; flex-shrink:0;">
+                                <button class="btn btn-secondary" onclick="${orVariantFn}(${c.id})">🔀 OU</button>
+                                <button class="btn btn-secondary" onclick="${editFn}(${c.id})">✏️ Modifier</button>
+                                <button class="btn btn-danger" onclick="removeConstraint(${c.id})">✕ Supprimer</button>
+                            </div>
                         </div>
                     </div>
-                    <div class="constraint-details">${getConstraintText(c)}</div>
+                `;
+                return;
+            }
+
+            // Pas de ligne d'en-tête séparée : le bouton "Modifier" partagé (qui édite tout le
+            // bloc à la fois) se place directement sur la première ligne, à côté de ses propres
+            // boutons OU/Supprimer — les lignes suivantes n'ont pas besoin de leur propre
+            // "Modifier" puisque celui de la première ligne édite déjà tout le bloc.
+            html += `
+                <div class="constraint-item">
+                    ${item.items.map(({ c }, idx) => `
+                        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; padding: 8px 0; ${idx > 0 ? 'border-top: 1px solid rgba(255,255,255,0.1);' : ''}">
+                            <div style="display:flex; align-items:baseline; gap:8px; flex-wrap:wrap;">
+                                <span style="font-weight:600;">${positionLabel(c)}</span>
+                                <span class="constraint-details">${getConstraintText(c)}</span>
+                            </div>
+                            <div style="display:flex; gap:6px; flex-shrink:0;">
+                                <button class="btn btn-secondary" onclick="${orVariantFn}(${c.id})">🔀 OU</button>
+                                ${idx === 0 ? `<button class="btn btn-secondary" onclick="${editFn}(${firstId})">✏️ Modifier</button>` : ''}
+                                <button class="btn btn-danger" onclick="removeConstraint(${c.id})">✕ Supprimer</button>
+                            </div>
+                        </div>
+                    `).join('')}
                 </div>
             `;
         } else {
@@ -1389,11 +1616,8 @@ function buildConstraintItemsHTML(items) {
                 html += `
                     <div class="constraint-item" style="border: 1px dashed #e67e22; margin-bottom: ${idx < total - 1 ? '0' : '0'};">
                         <div class="constraint-header">
-                            <span class="constraint-position">
-                                ${label}
-                                <span style="color: #e67e22; font-size: 12px; font-weight: normal;">
-                                    — variante ${idx + 1}/${total}
-                                </span>
+                            <span class="constraint-position" style="font-size: 13px; font-weight: normal; color: #e67e22;">
+                                Variante ${idx + 1}/${total}
                             </span>
                             <div>
                                 <button class="btn btn-secondary" onclick="${orVariantFn}(${c.id})">🔀 OU</button>
@@ -1401,7 +1625,10 @@ function buildConstraintItemsHTML(items) {
                                 <button class="btn btn-danger" onclick="removeConstraint(${c.id})">✕ Supprimer</button>
                             </div>
                         </div>
-                        <div class="constraint-details">${getConstraintText(c)}</div>
+                        <div style="display:flex; align-items:baseline; gap:8px; flex-wrap:wrap;">
+                            <span style="font-weight:600;">${label}</span>
+                            <span class="constraint-details">${getConstraintText(c)}</span>
+                        </div>
                     </div>
                     ${idx < total - 1 ? `<div style="text-align: center; font-weight: bold; color: #e67e22; padding: 4px 0;">— OU —</div>` : ''}
                 `;
@@ -1527,6 +1754,92 @@ let distPresetTargetInputId = null;
 function initDistributionPresets() {
     createDistributionPresetModal();
     DISTRIBUTION_PRESET_FIELDS.forEach(attachDistributionPresetButton);
+}
+
+// Affiche/masque un message d'erreur sous le champ si la valeur saisie n'est pas dans un format
+// reconnu (Points, longueur de couleur, fit, delta K&R...) — même mécanisme que
+// validateDistributionField ci-dessous, généralisé à tous les champs numériques de contrainte.
+function validateRangeField(inputId, allowNegative = false) {
+    const input = document.getElementById(inputId);
+    if (!input) return true;
+
+    const { valid, reason } = validateRangeString(input.value, allowNegative);
+    const container = input.closest('.dist-preset-wrapper') || input;
+    let errorEl = document.getElementById(`${inputId}-error`);
+
+    if (!valid) {
+        input.classList.add('input-error');
+        if (!errorEl) {
+            errorEl = document.createElement('div');
+            errorEl.id = `${inputId}-error`;
+            errorEl.className = 'dist-error-msg';
+            container.parentNode.insertBefore(errorEl, container.nextSibling);
+        }
+        errorEl.textContent = `⚠️ ${reason}`;
+    } else {
+        input.classList.remove('input-error');
+        if (errorEl) errorEl.remove();
+    }
+
+    return valid;
+}
+
+// Liste de tous les champs numériques de contrainte (Points, couleurs, fits, delta K&R) sur
+// lesquels attacher la validation en direct, avec leur indicateur allowNegative respectif.
+const RANGE_VALIDATION_FIELDS = [
+    // Contraintes de main
+    ...['n', 'e', 's', 'w'].flatMap(pos => [
+        { id: `modal-${pos}-hcp`, allowNegative: false },
+        { id: `modal-${pos}-krdelta`, allowNegative: true },
+        { id: `modal-${pos}-spades`, allowNegative: false },
+        { id: `modal-${pos}-hearts`, allowNegative: false },
+        { id: `modal-${pos}-diamonds`, allowNegative: false },
+        { id: `modal-${pos}-clubs`, allowNegative: false }
+    ]),
+    // Contraintes de ligne
+    ...['ns', 'ew'].flatMap(line => [
+        { id: `line-${line}-hcp`, allowNegative: false },
+        { id: `line-${line}-krdelta`, allowNegative: true },
+        { id: `line-${line}-spades-fit`, allowNegative: false },
+        { id: `line-${line}-hearts-fit`, allowNegative: false },
+        { id: `line-${line}-diamonds-fit`, allowNegative: false },
+        { id: `line-${line}-clubs-fit`, allowNegative: false },
+        { id: `line-${line}-any-fit`, allowNegative: false }
+    ]),
+    // Séquence d'enchères
+    ...['bidOpener', 'bidResponder', 'bidOpp1', 'bidOpp2'].flatMap(prefix => [
+        { id: `${prefix}Hcp`, allowNegative: false },
+        { id: `${prefix}Spades`, allowNegative: false },
+        { id: `${prefix}Hearts`, allowNegative: false },
+        { id: `${prefix}Diamonds`, allowNegative: false },
+        { id: `${prefix}Clubs`, allowNegative: false }
+    ])
+];
+
+function initRangeValidation() {
+    RANGE_VALIDATION_FIELDS.forEach(({ id, allowNegative }) => {
+        const input = document.getElementById(id);
+        if (!input || input.dataset.rangeValidationAttached) return;
+        input.dataset.rangeValidationAttached = '1';
+        input.addEventListener('input', () => validateRangeField(id, allowNegative));
+        input.addEventListener('blur', () => validateRangeField(id, allowNegative));
+    });
+}
+
+// Vérifie tous les champs numériques d'une liste et renvoie les messages d'erreur groupés par
+// libellé (position/ligne/rôle), pour bloquer la sauvegarde comme le fait déjà la validation des
+// distributions — sans ce blocage, la validation "en direct" pourrait être contournée (saisie
+// puis clic immédiat sur Enregistrer avant que l'événement input/blur n'ait eu lieu, ou simple
+// oubli de corriger avant de valider).
+function collectRangeErrors(fieldsWithLabels) {
+    const errors = [];
+    for (const { id, label, allowNegative } of fieldsWithLabels) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        const { valid, reason } = validateRangeString(el.value, allowNegative);
+        if (!valid) errors.push(`${label} : ${reason}`);
+    }
+    return errors;
 }
 
 // Affiche/masque un message d'erreur sous le champ si un ou plusieurs tokens de la
@@ -1672,6 +1985,7 @@ function applyDistributionPresetModal() {
 
 document.addEventListener('DOMContentLoaded', initDistributionPresets);
 document.addEventListener('DOMContentLoaded', initDistributionValidation);
+document.addEventListener('DOMContentLoaded', initRangeValidation);
 
 // ========================================
 // PRESETS DE POINTS (HCP) — bouton + modal cochable, sur le même principe que les distributions
