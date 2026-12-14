@@ -1086,6 +1086,12 @@ function importConstraintsPreset(event) {
             return;
         }
         
+        if (importedConstraints.some(c => c && c.type === 'relation' && !validRelationConstraint(c))) {
+            alert('Le fichier contient une contrainte relationnelle invalide.');
+            event.target.value = '';
+            return;
+        }
+
         if (constraints.length > 0) {
             const confirmed = await showConfirmDialog(
                 `Vous avez ${constraints.length} contrainte(s) en cours. ` +
@@ -1290,7 +1296,92 @@ function isRangeActive(range, defaultMax) {
     return range.min > 0 || range.max < defaultMax;
 }
 
+
+const relationConditions = {
+    short: 'une courte (0 ou 1 carte)', void: 'une chicane', singleton: 'un singleton',
+    doubleton: 'un doubleton', '3plus': 'au moins 3 cartes', '4plus': 'au moins 4 cartes',
+    '5plus': 'au moins 5 cartes', ownShortest: 'une de ses couleurs les plus courtes',
+    ownLongest: 'une de ses couleurs les plus longues'
+};
+const relationSelectors = {
+    longest: 'la couleur la plus longue', shortest: 'la couleur la plus courte',
+    majorLongest: 'la majeure la plus longue', minorLongest: 'la mineure la plus longue'
+};
+let editingRelationId = null;
+let editingRelationGroup = null;
+
+function relationText(c) {
+    if (!validRelationConstraint(c)) return 'Contrainte relationnelle invalide';
+    return 'possède ' + relationConditions[c.condition] + ' dans ' +
+        relationSelectors[c.selector] + ' de ' + getPositionName(c.reference) +
+        ' (ex æquo : ' + (c.ties === 'all' ? 'toutes les couleurs' : 'au moins une couleur') + ')';
+}
+function readRelationForm() {
+    return {
+        id: editingRelationId === null ? Date.now() + Math.random() : editingRelationId,
+        type: 'relation', operator: 'AND', groupId: editingRelationGroup,
+        position: document.getElementById('relation-position').value,
+        condition: document.getElementById('relation-condition').value,
+        selector: document.getElementById('relation-selector').value,
+        reference: document.getElementById('relation-reference').value,
+        ties: document.getElementById('relation-ties').value
+    };
+}
+function previewRelationConstraint() {
+    const c = readRelationForm();
+    document.getElementById('relation-preview').textContent = validRelationConstraint(c)
+        ? getPositionName(c.position) + ' ' + relationText(c)
+        : 'Choisissez deux joueurs différents.';
+}
+function openRelationConstraintsModal(id = null) {
+    const c = id === null ? null : constraints.find(x => x.type === 'relation' && x.id === id);
+    if (id !== null && !c) return;
+    editingRelationId = c ? c.id : null;
+    editingRelationGroup = c ? (c.groupId || defaultGroupId()) : activeGroupId;
+    const defaults = { position: 'E', condition: 'short', selector: 'longest', reference: 'N', ties: 'any' };
+    for (const key of Object.keys(defaults)) {
+        document.getElementById('relation-' + key).value = c ? c[key] : defaults[key];
+    }
+    previewRelationConstraint();
+    document.getElementById('relationConstraintsModal').style.display = 'block';
+    document.getElementById('relation-position').focus();
+}
+function closeRelationConstraintsModal() {
+    document.getElementById('relationConstraintsModal').style.display = 'none';
+    editingRelationId = null;
+    editingRelationGroup = null;
+}
+function saveRelationConstraint() {
+    const c = readRelationForm();
+    if (!validRelationConstraint(c)) {
+        alert('Choisissez deux joueurs différents et des paramètres valides.');
+        return;
+    }
+    if (editingRelationId === null) {
+        while (constraints.some(x => x.id === c.id)) c.id += 1;
+        constraints.push(c);
+    } else {
+        const idx = constraints.findIndex(x => x.type === 'relation' && x.id === editingRelationId);
+        if (idx === -1) return;
+        constraints[idx] = c;
+    }
+    closeRelationConstraintsModal();
+    renderConstraints();
+}
+function renderRelationItems(items) {
+    return items.map(c => {
+        if (!validRelationConstraint(c)) return '';
+        return '<div class="constraint-item"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">' +
+            '<div><span class="constraint-position">' + getPositionName(c.position) + '</span> ' +
+            '<span class="constraint-details">' + relationText(c) + '</span></div>' +
+            '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+            '<button class="btn btn-secondary" onclick="openRelationConstraintsModal(' + c.id + ')">✏️ Modifier</button>' +
+            '<button class="btn btn-danger" onclick="removeConstraint(' + c.id + ')">✕ Supprimer</button></div></div></div>';
+    }).join('');
+}
+
 function getConstraintText(c) {
+    if (c.type === 'relation') return relationText(c);
     if (c.type === 'line') {
         const pointTypeLabel = c.pointType === 'hl' ? 'HL' : 'HCP';
         let parts = [];
@@ -1488,6 +1579,8 @@ function positionLabel(c) {
 // variantes OU par position/ligne, inchangée — seule la portée (un bloc plutôt que la totalité)
 // a changé.
 function buildConstraintItemsHTML(items) {
+    const relationItems = items.filter(c => c.type === 'relation');
+    items = items.filter(c => c.type !== 'relation');
     const orGroups = {}; // groupKey -> [constraints]
     const orGroupOrder = []; // ordre d'apparition des groupes dans le tableau d'origine
     const andHandItems = []; // {c, originalIndex} - contraintes de main non-OU
@@ -1638,7 +1731,7 @@ function buildConstraintItemsHTML(items) {
         }
     });
 
-    return html;
+    return html + renderRelationItems(relationItems);
 }
 
 // Affiche la liste de contraintes, groupée par scénario (constraintGroups). Chaque scénario est
@@ -2159,6 +2252,8 @@ function setupOverlayCloseOnClickOutside(overlay, closeFn) {
 }
 
 function initOverlayCloseHandlers() {
+    const relationModal = document.getElementById('relationConstraintsModal');
+    if (relationModal) setupOverlayCloseOnClickOutside(relationModal, closeRelationConstraintsModal);
     const handModal = document.getElementById('handConstraintsModal');
     if (handModal) setupOverlayCloseOnClickOutside(handModal, cancelHandConstraintsModal);
 

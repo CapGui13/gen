@@ -699,7 +699,46 @@ function checkHandSEF(hand, sefData) {
     return true;
 }
 
+function validRelationConstraint(c) {
+    return !!c && c.type === 'relation' &&
+        ['N','E','S','W'].includes(c.position) &&
+        ['N','E','S','W'].includes(c.reference) && c.position !== c.reference &&
+        ['longest','shortest','majorLongest','minorLongest'].includes(c.selector) &&
+        ['short','void','singleton','doubleton','3plus','4plus','5plus','ownShortest','ownLongest'].includes(c.condition) &&
+        ['any','all'].includes(c.ties) &&
+        (!c.operator || c.operator === 'AND') &&
+        Number.isFinite(c.id);
+}
+
+function checkRelationConstraint(deal,c) {
+    if (!validRelationConstraint(c)) return false;
+    const target = deal[c.position], ref = deal[c.reference];
+    const pool = c.selector === 'majorLongest' ? SUITS.slice(0,2) :
+        c.selector === 'minorLongest' ? SUITS.slice(2) : SUITS;
+    const lengths = pool.map(s => ref[s].length);
+    const extreme = c.selector === 'shortest' ? Math.min(...lengths) : Math.max(...lengths);
+    const selected = pool.filter(s => ref[s].length === extreme);
+    const targetLengths = SUITS.map(s => target[s].length);
+    function matches(s) {
+        const n = target[s].length;
+        switch(c.condition) {
+            case 'short': return n <= 1;
+            case 'void': return n === 0;
+            case 'singleton': return n === 1;
+            case 'doubleton': return n === 2;
+            case '3plus': return n >= 3;
+            case '4plus': return n >= 4;
+            case '5plus': return n >= 5;
+            case 'ownShortest': return n === Math.min(...targetLengths);
+            case 'ownLongest': return n === Math.max(...targetLengths);
+            default: return false;
+        }
+    }
+    return c.ties === 'all' ? selected.every(matches) : selected.some(matches);
+}
+
 function checkConstraint(deal, constraint) {
+    if (constraint.type === 'relation') return checkRelationConstraint(deal, constraint);
     if (constraint.type === 'line') {
         const positions = constraint.line === 'NS' ? ['N', 'S'] : ['E', 'W'];
         const pointType = constraint.pointType || 'hcp';

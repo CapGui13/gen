@@ -67,6 +67,7 @@
                 <div class="top-controls-buttons" style="flex: 1;">
                     <button class="btn btn-primary" onclick="openHandConstraintsModal()">+ Contraintes de main</button>
                     <button class="btn btn-primary" onclick="openLineConstraintsModal()">+ Contraintes de ligne</button>
+                    <button class="btn btn-primary" onclick="openRelationConstraintsModal()">+ Contraintes relationnelles</button>
                     <button class="btn btn-primary" onclick="openBiddingSequenceModal()">+ Séquence d'enchères</button>
                     <button class="btn btn-download" onclick="exportConstraintsPreset()">💾 Exporter les contraintes</button>
                     <button class="btn btn-download" onclick="document.getElementById('importPresetInput').click()">📂 Importer des contraintes</button>
@@ -719,9 +720,43 @@
         </div>
     </div>
 	
+    <div id="relationConstraintsModal" class="modal" style="display:none;">
+        <div class="modal-content" style="max-width:560px;">
+            <div class="modal-header">
+                <h2 class="modal-title">Contraintes relationnelles</h2>
+                <button class="close-btn" onclick="closeRelationConstraintsModal()" aria-label="Fermer">&times;</button>
+            </div>
+            <div class="form-group">
+                <label for="relation-position">Joueur concerné</label>
+                <select id="relation-position" onchange="previewRelationConstraint()" style="width:100%;"><option value="N">Nord</option><option value="E">Est</option><option value="S">Sud</option><option value="W">Ouest</option></select>
+            </div>
+            <div class="form-group">
+                <label for="relation-condition">Doit posséder</label>
+                <select id="relation-condition" onchange="previewRelationConstraint()" style="width:100%;"><option value="short">Une courte (0 ou 1 carte)</option><option value="void">Une chicane</option><option value="singleton">Un singleton</option><option value="doubleton">Un doubleton</option><option value="3plus">Au moins 3 cartes</option><option value="4plus">Au moins 4 cartes</option><option value="5plus">Au moins 5 cartes</option><option value="ownShortest">Une de ses couleurs les plus courtes</option><option value="ownLongest">Une de ses couleurs les plus longues</option></select>
+            </div>
+            <div class="form-group">
+                <label for="relation-selector">Dans</label>
+                <select id="relation-selector" onchange="previewRelationConstraint()" style="width:100%;"><option value="longest">La couleur la plus longue</option><option value="shortest">La couleur la plus courte</option><option value="majorLongest">La majeure la plus longue</option><option value="minorLongest">La mineure la plus longue</option></select>
+            </div>
+            <div class="form-group">
+                <label for="relation-reference">Du joueur</label>
+                <select id="relation-reference" onchange="previewRelationConstraint()" style="width:100%;"><option value="N">Nord</option><option value="E">Est</option><option value="S">Sud</option><option value="W">Ouest</option></select>
+            </div>
+            <div class="form-group">
+                <label for="relation-ties">En cas de couleurs ex æquo</label>
+                <select id="relation-ties" onchange="previewRelationConstraint()" style="width:100%;"><option value="any">Au moins une des couleurs</option><option value="all">Toutes les couleurs ex æquo</option></select>
+            </div>
+            <div id="relation-preview" aria-live="polite" style="padding:12px;border:1px solid #3498db;border-radius:8px;line-height:1.5;margin:12px 0;"></div>
+            <div class="modal-footer">
+                <button class="btn btn-secondary" onclick="closeRelationConstraintsModal()">Annuler</button>
+                <button class="btn btn-primary" onclick="saveRelationConstraint()">Enregistrer</button>
+            </div>
+        </div>
+    </div>
+
     <script src="sequences.js"></script>
-    <script src="generator.js"></script>
-    <script src="modal.js"></script>
+    <script src="generator.js?v=relation1"></script>
+    <script src="modal.js?v=relation1"></script>
     <script>var Module = {};</script>
     <script src="dds-lib.js"></script>
     <script src="dds-controller.js"></script>
