@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Générateur de Donnes de Bridge</title>
-    <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet" href="styles.css?v=relation-layout2">
     <!--
         ===== STRUCTURE GÉNÉRALE =====
         index.html est le point d'entrée. Il charge tous les scripts JS (generator.js, modal.js,
@@ -65,12 +65,16 @@
                 </div>
                 
                 <div class="top-controls-buttons" style="flex: 1;">
-                    <button class="btn btn-primary" onclick="openHandConstraintsModal()">+ Contraintes de main</button>
-                    <button class="btn btn-primary" onclick="openLineConstraintsModal()">+ Contraintes de ligne</button>
-                    <button class="btn btn-primary" onclick="openRelationConstraintsModal()">+ Contraintes relationnelles</button>
-                    <button class="btn btn-primary" onclick="openBiddingSequenceModal()">+ Séquence d'enchères</button>
-                    <button class="btn btn-download" onclick="exportConstraintsPreset()">💾 Exporter les contraintes</button>
-                    <button class="btn btn-download" onclick="document.getElementById('importPresetInput').click()">📂 Importer des contraintes</button>
+                    <div class="top-constraint-actions">
+                        <button class="btn btn-primary" onclick="openHandConstraintsModal()">+ Contraintes de main</button>
+                        <button class="btn btn-primary" onclick="openLineConstraintsModal()">+ Contraintes de ligne</button>
+                        <button class="btn btn-primary" onclick="openRelationConstraintsModal()">+ Contraintes relationnelles</button>
+                        <button class="btn btn-primary" onclick="openBiddingSequenceModal()">+ Séquence d'enchères</button>
+                    </div>
+                    <div class="top-preset-actions">
+                        <button class="btn btn-download" onclick="exportConstraintsPreset()">💾 Exporter les contraintes</button>
+                        <button class="btn btn-download" onclick="document.getElementById('importPresetInput').click()">📂 Importer des contraintes</button>
+                    </div>
                     <input type="file" id="importPresetInput" accept=".json" style="display:none;" onchange="importConstraintsPreset(event)">
                 </div>
             </div>
