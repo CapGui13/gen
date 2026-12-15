@@ -5,6 +5,25 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Générateur de Donnes de Bridge</title>
     <link rel="stylesheet" href="styles.css?v=relation-layout2">
+    <style>
+        /* Le bouton de lancement invisible conserve la largeur du groupe pendant le calcul. */
+        #resultsPanel .dd-action-slot {
+            display: inline-grid;
+            vertical-align: middle;
+            margin-right: 10px;
+        }
+        #resultsPanel .dd-action-slot > .btn {
+            grid-area: 1 / 1;
+            margin: 0;
+        }
+        @media (max-width: 700px) {
+            #resultsPanel .dd-action-slot {
+                flex: 1 1 auto;
+                min-width: 0;
+                margin: 0;
+            }
+        }
+    </style>
     <!--
         ===== STRUCTURE GÉNÉRALE =====
         index.html est le point d'entrée. Il charge tous les scripts JS (generator.js, modal.js,
@@ -128,8 +147,10 @@
                 <h2 id="resultsTitle">Donnes générées</h2>
                 <div>
                     <button class="btn btn-primary" onclick="openStatsModal()">📊 Statistiques</button>
-                    <button class="btn btn-secondary" onclick="computeDoubleDummyForAllDeals()">🧮 Calculer le double mort</button>
-                    <button id="ddCancelBtn" class="btn btn-danger" style="display:none;" onclick="cancelDoubleDummyBatch()">⏹ Arrêter le calcul</button>
+                    <span class="dd-action-slot">
+                        <button id="ddStartBtn" class="btn btn-secondary" onclick="computeDoubleDummyForAllDeals()">🧮 Calculer le double mort</button>
+                        <button id="ddCancelBtn" class="btn btn-danger" style="display:none;" onclick="cancelDoubleDummyBatch()">⏹ Arrêter le calcul</button>
+                    </span>
                     <button class="btn btn-secondary" onclick="shuffleDeals()">🔀 Réorganiser au hasard</button>
                     <button class="btn btn-download" onclick="exportToPBN()">⬇ Télécharger PBN</button>
                     <button class="btn btn-download" onclick="exportToLIN()">⬇ Télécharger LIN</button>
@@ -763,7 +784,7 @@
     <script src="modal.js?v=relation1"></script>
     <script>var Module = {};</script>
     <script src="dds-lib.js"></script>
-    <script src="dds-controller.js"></script>
+    <script src="dds-controller.js?v=stable-dd-actions"></script>
     <script>
 		function toggleDealerSelection() {
 			const isRotating = document.getElementById('rotatingDealer').checked;
