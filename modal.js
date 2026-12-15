@@ -1061,10 +1061,12 @@ function validateImportedPreset(items, groups) {
     }
     const singleRange = (v, min, max) => object(v) && Number.isFinite(v.min) && Number.isFinite(v.max) &&
         v.min >= min && v.max <= max && v.min <= v.max;
-    const range = (v, min, max) => singleRange(v,min,max) || (object(v) && Array.isArray(v.ranges) &&
-        v.ranges.length > 0 && v.ranges.every(r => singleRange(r,min,max)));
+    const range = (v, min, max) => object(v) && (Object.prototype.hasOwnProperty.call(v,'ranges')
+        ? Array.isArray(v.ranges) && v.ranges.length > 0 && v.ranges.every(r => singleRange(r,min,max))
+        : singleRange(v,min,max));
     const suitNames = ['SPADES','HEARTS','DIAMONDS','CLUBS'];
-    const validSuitRanges = (v, keys, max=13) => object(v) && Object.entries(v).every(([k,r]) => keys.includes(k) && range(r,0,max));
+    const validSuitRanges = (v, keys, legacyLine=false) => object(v) && Object.entries(v).every(([k,r]) => keys.includes(k) &&
+        (range(r,0,13) || (legacyLine && object(r) && !Object.prototype.hasOwnProperty.call(r,'ranges') && r.min === 0 && r.max === 26)));
     const validString = v => v === undefined || typeof v === 'string';
     const distribution = v => v === undefined || (typeof v === 'string' && validateDistributionString(v).valid);
     const comparison = v => v === undefined || (Array.isArray(v) ? v : [v]).every(x =>
@@ -1084,11 +1086,11 @@ function validateImportedPreset(items, groups) {
         if (c.type === 'relation') { if (!validRelationConstraint(c)) return fail; continue; }
         if (c.type === 'line') {
             if (!['NS','EW'].includes(c.line) || (c.pointType && !['hcp','hl'].includes(c.pointType)) ||
-                (c.hcp != null && !range(c.hcp,0,40)) || (c.fits != null && !validSuitRanges(c.fits,[...suitNames,'ANY'],26)) ||
+                (c.hcp != null && !range(c.hcp,0,40)) || (c.fits != null && !validSuitRanges(c.fits,[...suitNames,'ANY'],true)) ||
                 (c.noMajorFit != null && typeof c.noMajorFit !== 'boolean')) return fail;
         } else if (c.type === 'hand' || c.type === undefined) {
             if (!['N','E','S','W'].includes(c.position) || (c.pointType && !['hcp','hl','hld'].includes(c.pointType)) ||
-                !validSuitRanges(c.suits,suitNames) || !suitNames.every(k=>Object.hasOwn(c.suits,k)) ||
+                !validSuitRanges(c.suits,suitNames) || !suitNames.every(k=>Object.prototype.hasOwnProperty.call(c.suits,k)) ||
                 !distribution(c.distributions) || !validString(c.excludeDistributions) || !comparison(c.suitComparison) ||
                 !validString(c.biddingSequence) || !validString(c.biddingRole)) return fail;
             if (c.OR !== undefined) {
@@ -1157,7 +1159,13 @@ function importConstraintsPreset(event) {
         // Les contraintes sans groupId (venant de l'ancien format, ou d'un export antérieur
         // à cette fonctionnalité) rejoignent le premier scénario importé.
         const firstImportedGroupId = importedGroups[0].id;
-        importedConstraints.forEach(c => { if (!c.groupId) c.groupId = firstImportedGroupId; if (!c.type) c.type = 'hand'; });
+        importedConstraints.forEach(c => {
+            if (!c.groupId) c.groupId = firstImportedGroupId;
+            if (!c.type) c.type = 'hand';
+            if (c.type === 'line' && c.fits) {
+                for (const r of Object.values(c.fits)) if (!r.ranges && r.min === 0 && r.max === 26) r.max = 13;
+            }
+        });
 
         constraints = importedConstraints;
         constraintGroups = importedGroups;
