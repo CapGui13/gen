@@ -109,6 +109,17 @@ const BRIDGE_CYCLE = [
     { dealer: 'W', vulnerable: 'EW' }         // 16
 ];
 
+let generationRunning = false;
+
+function getDealMetadata(deal, boardNumber) {
+    const config = deal && deal._dealerConfig;
+    const metadata = config
+        ? (config.rotating ? BRIDGE_CYCLE[(boardNumber - 1) % 16] : { dealer: config.fixed, vulnerable: 'None' })
+        : getDealerAndVulnerability(boardNumber);
+    const dealerMap = { N: 'S', S: 'N', E: 'W', W: 'E' };
+    return { dealer: deal && deal._rotated ? dealerMap[metadata.dealer] : metadata.dealer, vulnerable: metadata.vulnerable };
+}
+
 function getDealerAndVulnerability(boardNumber) {
     const isRotating = document.getElementById('rotatingDealer').checked;
     
@@ -923,14 +934,14 @@ function checkGroupConstraints(deal, groupConstraints) {
 // (Pas de parenthésage arbitraire : au-delà de 2-3 blocs, l'évaluation reste strictement
 // séquentielle gauche→droite, comme une calculatrice basique — suffisant pour l'usage visé,
 // une vraie arborescence de groupes imbriqués serait disproportionnée ici.)
-function checkAllConstraints(deal) {
-    if (constraints.length === 0) return true;
+function checkAllConstraints(deal, constraintList = constraints, groupList = constraintGroups) {
+    if (constraintList.length === 0) return true;
 
-    const dgid = defaultGroupId();
-    const groups = constraintGroups.length > 0 ? constraintGroups : [{ id: dgid, operator: 'AND' }];
+    const dgid = (groupList[0] && groupList[0].id) || 'g0';
+    const groups = groupList.length > 0 ? groupList : [{ id: dgid, operator: 'AND' }];
 
     function constraintsOfGroup(groupId) {
-        return constraints.filter(c => (c.groupId || dgid) === groupId);
+        return constraintList.filter(c => (c.groupId || dgid) === groupId);
     }
 
     // Un scénario vide (créé via "+ Scénario alternatif" mais jamais rempli) ne doit compter
@@ -956,81 +967,86 @@ function checkAllConstraints(deal) {
 // append=false : génère `numDeals` donnes en remplaçant celles déjà présentes.
 // append=true  : génère `numDeals` donnes SUPPLÉMENTAIRES, ajoutées à la suite des existantes
 //                (mêmes contraintes, numérotation des donnes qui continue naturellement).
+function setGenerationRunning(running) {
+    generationRunning = running;
+    for (const id of ['generateDealsBtn','addDealsBtn']) {
+        const button = document.getElementById(id);
+        if (button) button.disabled = running;
+    }
+}
 function generateDeals(append = false) {
-    const numDeals = parseInt(document.getElementById('numDeals').value);
+    if (generationRunning) return;
+    const numDeals = Number(document.getElementById('numDeals').value);
+    if (!Number.isInteger(numDeals) || numDeals < 1 || numDeals > 1000) {
+        alert('Saisissez un nombre entier de donnes entre 1 et 1 000.');
+        return;
+    }
     const isRotating = document.getElementById('rotatingDealer').checked;
     const fixedDealer = document.getElementById('fixedDealer').value;
-    
-    if (!isRotating && !fixedDealer) {
+    if (!isRotating && !['N','E','S','W'].includes(fixedDealer)) {
         alert('Veuillez sélectionner un donneur fixe ou cocher "Donneur rotatif"');
         return;
     }
-    
+
+    // Snapshot indépendant des modifications de l'interface pendant la recherche.
+    const constraintSnapshot = JSON.parse(JSON.stringify(constraints));
+    const groupSnapshot = JSON.parse(JSON.stringify(constraintGroups));
+    const dealerConfig = { rotating: isRotating, fixed: fixedDealer };
+    const randomizeLines = !!document.getElementById('randomizeLines')?.checked;
+    const collected = [];
+    setGenerationRunning(true);
     document.getElementById('loadingPanel').style.display = 'block';
     if (!append) {
+        resetDoubleDummyForNewGeneration();
         document.getElementById('resultsPanel').style.display = 'none';
     }
-    
     const cancelBtn = document.getElementById('cancelGenBtn');
     if (cancelBtn) {
         cancelBtn.disabled = false;
         cancelBtn.textContent = '⏹ Annuler la génération';
     }
-    
     generationCancelled = false;
-    
-    const baseCount = append ? generatedDeals.length : 0;
-    const targetCount = baseCount + numDeals;
     updateProgressCounter(0, 0, numDeals);
-    
-    if (!append) {
-        generatedDeals = [];
-    }
     let attempts = 0;
     const maxAttempts = 1000000;
     const batchSize = 1000;
-    
+    function finish(cancelled) {
+        const baseCount = append ? generatedDeals.length : 0;
+        if (collected.length) {
+            if (append) generatedDeals.push(...collected);
+            else generatedDeals = collected;
+        }
+        finishGeneration(attempts, collected.length, numDeals, cancelled, append, baseCount);
+    }
     function generateBatch() {
-        if (generationCancelled) {
-            finishGeneration(attempts, generatedDeals.length - baseCount, numDeals, true, append);
-            return;
-        }
-        
-        const startTime = Date.now();
-        const randomizeLinesCheckbox = document.getElementById('randomizeLines');
-        const randomizeLines = randomizeLinesCheckbox && randomizeLinesCheckbox.checked;
-        
-        while (generatedDeals.length < targetCount && attempts < maxAttempts) {
-            let deal = generateDeal();
-            
-            if (checkAllConstraints(deal)) {
-                // Appliquer la rotation aléatoire si activée
-                let rotated = false;
-                if (randomizeLines && Math.random() < 0.5) {
-                    deal = rotateDeal180(deal);
-                    rotated = true;
+        if (generationCancelled) { finish(true); return; }
+        try {
+            const startTime = Date.now();
+            while (collected.length < numDeals && attempts < maxAttempts) {
+                let deal = generateDeal();
+                if (checkAllConstraints(deal, constraintSnapshot, groupSnapshot)) {
+                    const rotated = randomizeLines && Math.random() < 0.5;
+                    if (rotated) deal = rotateDeal180(deal);
+                    deal._rotated = rotated;
+                    deal._dealerConfig = dealerConfig;
+                    collected.push(deal);
                 }
-                // Stocker l'info de rotation avec la donne
-                deal._rotated = rotated;
-                generatedDeals.push(deal);
+                attempts++;
+                if (attempts % batchSize === 0 || Date.now() - startTime > 50) break;
             }
-            attempts++;
-            
-            if (attempts % batchSize === 0 || Date.now() - startTime > 50) {
-                break;
-            }
-        }
-        
-        updateProgressCounter(attempts, generatedDeals.length - baseCount, numDeals);
-        
-        if (generatedDeals.length < targetCount && attempts < maxAttempts && !generationCancelled) {
-            requestAnimationFrame(generateBatch);
-        } else {
-            finishGeneration(attempts, generatedDeals.length - baseCount, numDeals, generationCancelled, append);
+            updateProgressCounter(attempts, collected.length, numDeals);
+            if (collected.length < numDeals && attempts < maxAttempts && !generationCancelled) {
+                requestAnimationFrame(generateBatch);
+            } else finish(generationCancelled);
+        } catch (error) {
+            setGenerationRunning(false);
+            document.getElementById('loadingPanel').style.display = 'none';
+            renderDeals(true);
+            console.error('Erreur de génération', error);
+            alert('Impossible de terminer la génération. Les donnes précédentes sont conservées.');
         }
     }
-    
-    setTimeout(() => generateBatch(), 100);
+    setTimeout(generateBatch, 100);
 }
 
 // Ajoute `numDeals` donnes supplémentaires à la suite de celles déjà générées, sans rien effacer
@@ -1048,11 +1064,12 @@ function cancelGeneration() {
     }
 }
 
-function finishGeneration(attempts, found, target, cancelled = false, append = false) {
+function finishGeneration(attempts, found, target, cancelled = false, append = false, baseCount = 0) {
+    setGenerationRunning(false);
     document.getElementById('loadingPanel').style.display = 'none';
     
     if (generatedDeals.length > 0) {
-        renderDeals(append);
+        renderDeals(append, append ? baseCount : 0);
         document.getElementById('resultsPanel').style.display = 'block';
     }
     
@@ -1069,12 +1086,12 @@ function finishGeneration(attempts, found, target, cancelled = false, append = f
 
 function updateProgressCounter(attempts, found, target) {
     const loadingContent = document.getElementById('loadingContent');
-    const percentage = Math.min((found / target) * 100, 100);
+    const percentage = target > 0 ? Math.min((found / target) * 100, 100) : 0;
     loadingContent.innerHTML = `
-        <div style="font-size: 18px; color: #2c3e50; margin-bottom: 10px;">
+        <div class="generation-progress-title" style="font-size: 18px; margin-bottom: 10px;">
             Génération en cours...
         </div>
-        <div style="font-size: 16px; color: #555;">
+        <div class="generation-progress-count" style="font-size: 16px;">
             <strong>${found}</strong> / ${target} donnes trouvées
         </div>
         <div style="font-size: 14px; color: #7f8c8d; margin-top: 5px;">
@@ -1090,7 +1107,7 @@ function updateProgressCounter(attempts, found, target) {
 
 // append=true : on vient d'ajouter des donnes à la suite des existantes — on ne réinitialise
 // PAS le double mort (les calculs déjà faits ou en cours pour les anciennes donnes restent valables).
-function renderDeals(append = false) {
+function renderDeals(append = false, firstNewIndex = 0) {
     const container = document.getElementById('dealsContainer');
     document.getElementById('resultsTitle').textContent = `${generatedDeals.length} donne(s) générée(s)`;
     
@@ -1098,15 +1115,12 @@ function renderDeals(append = false) {
         resetDoubleDummyForNewGeneration();
     }
     
-    container.innerHTML = generatedDeals.map((deal, idx) => {
+    const incremental = append && firstNewIndex > 0 && container.children.length === firstNewIndex;
+    const offset = incremental ? firstNewIndex : 0;
+    const html = generatedDeals.slice(offset).map((deal, localIdx) => {
+        const idx = localIdx + offset;
         const boardNumber = idx + 1;
-        let { dealer, vulnerable } = getDealerAndVulnerability(boardNumber);
-        
-        // Si la donne a été pivotée à 180°, inverser le donneur
-        if (deal._rotated) {
-            const dealerMap = { 'N': 'S', 'S': 'N', 'E': 'W', 'W': 'E' };
-            dealer = dealerMap[dealer];
-        }
+        const { dealer, vulnerable } = getDealMetadata(deal, boardNumber);
         
         const renderHand = (pos, posClass) => {
             const hand = deal[pos];
@@ -1196,11 +1210,15 @@ function renderDeals(append = false) {
                     </div>
                 </div>
                 <div class="dd-table-container" id="dd-table-${idx}">
-                    ${deal._ddTable ? buildDDTableHTML(deal._ddTable, idx) : ddPlaceholderHTML(idx)}
+                    ${ddCardContent(deal, idx)}
                 </div>
             </div>
         `;
     }).join('');
+
+    if (incremental) container.insertAdjacentHTML('beforeend', html);
+    else container.innerHTML = html;
+    document.getElementById('resultsPanel').style.display = generatedDeals.length ? 'block' : 'none';
 
     // Applique le filtre par palier actuellement sélectionné (utile en mode "ajout" :
     // les nouvelles donnes doivent respecter le filtre déjà en place).
@@ -1221,7 +1239,7 @@ function renderDeals(append = false) {
 // retard pour un ancien index se retrouverait sinon appliqué à la mauvaise donne après le
 // décalage des index consécutif à la suppression.
 function deleteDeal(idx) {
-    if (!generatedDeals || idx < 0 || idx >= generatedDeals.length) return;
+    if (generationRunning || !generatedDeals || idx < 0 || idx >= generatedDeals.length) return;
 
     if (!confirm(`Supprimer la donne #${idx + 1} ?`)) return;
 
@@ -1238,7 +1256,7 @@ function deleteDeal(idx) {
 // sa table de double mort déjà calculée, si elle l'avait (_ddTable est stocké sur l'objet
 // donne lui-même, indépendant de sa position dans le tableau).
 function shuffleDeals() {
-    if (!generatedDeals || generatedDeals.length < 2) return;
+    if (generationRunning || !generatedDeals || generatedDeals.length < 2) return;
 
     for (let i = generatedDeals.length - 1; i > 0; i--) {
         const j = Math.floor(Math.random() * (i + 1));
@@ -1252,13 +1270,7 @@ function shuffleDeals() {
 
 // Construit le bloc PBN d'une seule donne (réutilisé pour l'export global et l'export individuel).
 function buildPBNBlock(deal, boardNumber) {
-    let { dealer, vulnerable } = getDealerAndVulnerability(boardNumber);
-
-    // Si la donne a été pivotée, inverser le donneur pour l'export
-    if (deal._rotated) {
-        const dealerMap = { 'N': 'S', 'S': 'N', 'E': 'W', 'W': 'E' };
-        dealer = dealerMap[dealer];
-    }
+    const { dealer, vulnerable } = getDealMetadata(deal, boardNumber);
 
     const hands = ['N', 'E', 'S', 'W'].map(pos => {
         return SUITS.map(suit => deal[pos][suit].join('')).join('.');
@@ -1321,8 +1333,10 @@ function downloadBlob(content, mimeType, defaultFilename) {
     const a = document.createElement('a');
     a.href = url;
     a.download = filename;
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function exportToPBN() {
@@ -1349,13 +1363,7 @@ const LIN_VULN_MAP = { 'None': '-', 'NS': 'n', 'EW': 'e', 'Both': 'b' };
 
 // Construit la ligne LIN "qx|..." d'une seule donne (réutilisé pour l'export global et individuel).
 function buildLINBlock(deal, boardNumber) {
-    let { dealer, vulnerable } = getDealerAndVulnerability(boardNumber);
-
-    // Si la donne a été pivotée, inverser le donneur pour l'export
-    if (deal._rotated) {
-        const dealerMap = { 'N': 'S', 'S': 'N', 'E': 'W', 'W': 'E' };
-        dealer = dealerMap[dealer];
-    }
+    const { dealer, vulnerable } = getDealMetadata(deal, boardNumber);
 
     const dealerNum = LIN_DEALER_NUM_MAP[dealer];
     const vulnCode = LIN_VULN_MAP[vulnerable];
@@ -1663,7 +1671,7 @@ async function toggleCardNotation() {
 
     // Si des donnes sont déjà affichées, les redessiner pour appliquer la nouvelle notation
     // (renderDeals réaffiche directement les tableaux de double mort déjà calculés).
-    if (generatedDeals && generatedDeals.length > 0) {
+    if (generatedDeals && generatedDeals.length > 0 && (!generationRunning || document.getElementById('resultsPanel').style.display !== 'none')) {
         renderDeals(true);
     }
 }
