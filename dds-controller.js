@@ -383,23 +383,30 @@ function ensureDDProgressElement() {
     return bar;
 }
 
+// Le bouton d'arrêt occupe le même emplacement que celui de lancement.
+function setDDBatchButtonState(active) {
+    const cancelBtn = document.getElementById('ddCancelBtn');
+    const startBtn = document.getElementById('ddStartBtn');
+    if (cancelBtn) cancelBtn.style.display = active ? '' : 'none';
+    if (startBtn) startBtn.style.visibility = active ? 'hidden' : '';
+}
+
 function updateDDProgress() {
     if (!ddBatchActive) return;
     const bar = document.getElementById('ddProgressBar');
     if (!bar) return;
-    const cancelBtn = document.getElementById('ddCancelBtn');
 
     if (ddBatchDone >= ddBatchTotal) {
         const suffix = ddBatchFailed > 0 ? ` (${ddBatchFailed} erreur(s))` : '';
         bar.textContent = `✓ Double mort calculé pour ${ddBatchTotal} donne(s)${suffix}`;
         ddBatchActive = false;
-        if (cancelBtn) cancelBtn.style.display = 'none';
+        setDDBatchButtonState(false);
         setTimeout(() => {
             if (bar.textContent.startsWith('✓')) bar.style.display = 'none';
         }, 4000);
     } else {
         bar.style.display = 'block';
-        if (cancelBtn) cancelBtn.style.display = '';
+        setDDBatchButtonState(true);
         const modeSuffix = ddWorkerPoolFailed ? ' (mode séquentiel, un seul cœur)' : '';
         bar.textContent = `⏳ Calcul du double mort...${modeSuffix} ${ddBatchDone} / ${ddBatchTotal}`;
     }
@@ -667,8 +674,7 @@ function cancelDoubleDummyBatch() {
             if (bar.textContent.startsWith('⏹')) bar.style.display = 'none';
         }, 3000);
     }
-    const cancelBtn = document.getElementById('ddCancelBtn');
-    if (cancelBtn) cancelBtn.style.display = 'none';
+    setDDBatchButtonState(false);
 
     applyDealFilter();
 }
@@ -686,6 +692,7 @@ function resetDoubleDummyForNewGeneration() {
     ddBatchDone = 0;
     ddBatchFailed = 0;
     ddBatchActive = false;
+    setDDBatchButtonState(false);
     const bar = document.getElementById('ddProgressBar');
     if (bar) bar.style.display = 'none';
 
