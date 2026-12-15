@@ -234,34 +234,53 @@ function dealMeetsSlamFilter(deal, mode) {
 // sans jamais réécrire le DOM ni relancer de calcul. À appeler après renderDeals() et après
 // chaque résultat DD reçu (applyResult), pour que les cartes apparaissent/disparaissent au
 // fur et à mesure que leur double mort devient disponible.
-function applyDealFilter() {
-    if (!generatedDeals) return;
-    const select = document.getElementById('dealSlamFilter');
-    const mode = select ? select.value : 'all';
-
-    let visibleCount = 0;
-    let pendingCount = 0;
-    let runningCount = 0;
-
-    generatedDeals.forEach((deal, idx) => {
-        const card = document.getElementById(`deal-card-${idx}`);
-        if (!card) return;
-        const visible = dealMeetsSlamFilter(deal, mode);
-        card.style.display = visible ? '' : 'none';
-        if (visible) visibleCount++;
-        if (mode !== 'all' && !deal._ddTable) { pendingCount++; if (ddInFlight.has(idx)) runningCount++; }
-    });
-
+// Un balayage complet seulement lors d'un changement de filtre ou de rendu.
+let ddFilterState = null;
+function getFilterCardState(idx, mode) {
+    const deal = generatedDeals[idx];
+    if (!deal) return { visible: 0, pending: 0, running: 0 };
+    const visible = dealMeetsSlamFilter(deal, mode) ? 1 : 0;
+    const pending = mode !== 'all' && !deal._ddTable ? 1 : 0;
+    const running = pending && ddInFlight.has(idx) ? 1 : 0;
+    const card = document.getElementById('deal-card-' + idx);
+    if (card) card.style.display = visible ? '' : 'none';
+    return { visible, pending, running };
+}
+function renderFilterCount(state) {
     const countEl = document.getElementById('dealFilterCount');
     if (!countEl) return;
-    if (mode === 'all') {
-        countEl.textContent = '';
-    } else {
-        let txt = `${visibleCount} / ${generatedDeals.length} donne(s) affichée(s)`;
-        if (runningCount > 0) txt += ` — ${runningCount} en cours de calcul`;
-        if (pendingCount > runningCount) txt += ` — ${pendingCount - runningCount} non calculée(s)`;
-        countEl.textContent = txt;
+    if (state.mode === 'all') { countEl.textContent = ''; return; }
+    let txt = state.visible + ' / ' + generatedDeals.length + ' donne(s) affichée(s)';
+    if (state.running > 0) txt += ' — ' + state.running + ' en cours de calcul';
+    if (state.pending > state.running) txt += ' — ' + (state.pending - state.running) + ' non calculée(s)';
+    countEl.textContent = txt;
+}
+function applyDealFilter() {
+    if (!generatedDeals) return;
+    const mode = document.getElementById('dealSlamFilter')?.value || 'all';
+    const state = { mode, cards: [], visible:0, pending:0, running:0 };
+    generatedDeals.forEach((deal, idx) => {
+        const card = getFilterCardState(idx,mode);
+        state.cards.push(card);
+        for (const k of ['visible','pending','running']) state[k] += card[k];
+    });
+    ddFilterState = state;
+    renderFilterCount(state);
+}
+function refreshFilterCards(indices) {
+    const mode = document.getElementById('dealSlamFilter')?.value || 'all';
+    if (!ddFilterState || ddFilterState.mode !== mode || ddFilterState.cards.length !== generatedDeals.length) {
+        applyDealFilter(); return;
     }
+    const state = ddFilterState;
+    for (const idx of indices) {
+        const previous = state.cards[idx];
+        if (!previous) continue;
+        const next = getFilterCardState(idx, mode);
+        for (const k of ['visible','pending','running']) state[k] += next[k] - previous[k];
+        state.cards[idx] = next;
+    }
+    renderFilterCount(state);
 }
 
 // file:// ne permet généralement pas de créer des Web Workers : autant le savoir avant
@@ -285,6 +304,7 @@ let ddBatchTotal = 0;
 let ddBatchDone = 0;
 let ddBatchFailed = 0;
 let ddBatchActive = false;
+const ddBatchPending = new Set();
 
 // Taille maximale du pool : un worker par cœur logique disponible, plafonné à 8.
 // La taille réelle grandit progressivement selon le travail en attente (voir dispatch),
@@ -528,7 +548,7 @@ function enqueueDDItems(items, trackBatch) {
         ddItemGeneration.set(item.id, item);
         ddQueue.push(item);
     }
-    scheduleDealFilter();
+    scheduleDealFilter(items.map(item => item.id));
     dispatch();
 }
 
@@ -605,10 +625,18 @@ function stepMainThread() {
 }
 
 let ddFilterFrame = null;
-function scheduleDealFilter() {
+const ddFilterDirty = new Set();
+function scheduleDealFilter(indices) {
     const select = document.getElementById('dealSlamFilter');
-    if (!select || select.value === 'all' || ddFilterFrame !== null) return;
-    ddFilterFrame = requestAnimationFrame(() => { ddFilterFrame = null; applyDealFilter(); });
+    if (!select || select.value === 'all') return;
+    for (const idx of indices) ddFilterDirty.add(idx);
+    if (ddFilterFrame !== null) return;
+    ddFilterFrame = requestAnimationFrame(() => {
+        ddFilterFrame = null;
+        const dirty = Array.from(ddFilterDirty);
+        ddFilterDirty.clear();
+        refreshFilterCards(dirty);
+    });
 }
 function applyResult(item, table, errorMessage) {
     if (!isCurrentDDItem(item)) return;
@@ -616,7 +644,7 @@ function applyResult(item, table, errorMessage) {
     ddInFlight.delete(id);
     ddItemGeneration.delete(id);
     if (!isValidDDTable(table)) table = null;
-    if (ddBatchActive) {
+    if (ddBatchActive && ddBatchPending.delete(id)) {
         ddBatchDone++;
         if (!table) ddBatchFailed++;
     }
@@ -629,7 +657,7 @@ function applyResult(item, table, errorMessage) {
     }
     setDDCellContent(id, ddCardContent(item.deal, id));
     if (ddBatchActive) updateDDProgress();
-    scheduleDealFilter();
+    scheduleDealFilter([id]);
 }
 
 function clearDDJobs() {
@@ -643,6 +671,7 @@ function clearDDJobs() {
     ddInFlight.clear();
     ddItemGeneration.clear();
     ddBatchActive = false;
+    ddBatchPending.clear();
     ddBatchTotal = 0;
     ddBatchDone = 0;
     ddBatchFailed = 0;
@@ -701,6 +730,8 @@ function computeDoubleDummyForAllDeals() {
     ddBatchTotal = generatedDeals.length;
     ddBatchDone = generatedDeals.length - items.length;
     ddBatchFailed = 0;
+    ddBatchPending.clear();
+    items.forEach(item => ddBatchPending.add(item.id));
 
     items.forEach(item => setDDCellContent(item.id, ddLoadingHTML('Calcul du double mort...')));
     enqueueDDItems(items, true);
