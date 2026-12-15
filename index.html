@@ -4,26 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Générateur de Donnes de Bridge</title>
-    <link rel="stylesheet" href="styles.css?v=relation-layout2">
-    <style>
-        /* Le bouton de lancement invisible conserve la largeur du groupe pendant le calcul. */
-        #resultsPanel .dd-action-slot {
-            display: inline-grid;
-            vertical-align: middle;
-            margin-right: 10px;
-        }
-        #resultsPanel .dd-action-slot > .btn {
-            grid-area: 1 / 1;
-            margin: 0;
-        }
-        @media (max-width: 700px) {
-            #resultsPanel .dd-action-slot {
-                flex: 1 1 auto;
-                min-width: 0;
-                margin: 0;
-            }
-        }
-    </style>
+    <link rel="stylesheet" href="styles.css?v=robustesse-20261215">
     <!--
         ===== STRUCTURE GÉNÉRALE =====
         index.html est le point d'entrée. Il charge tous les scripts JS (generator.js, modal.js,
@@ -125,27 +106,27 @@
 			<div class="form-group" id="randomizationSection">
 				<label style="margin: 0;">
 					<input type="checkbox" id="randomizeLines" style="width: auto; margin-right: 8px;">
-					Rotation aléatoire 180° NS/EO (50% de chances)
+					Rotation aléatoire à 180° (50% de chances)
 				</label>
 				<div class="info-text" style="margin-top: 5px;">
-					Active une rotation aléatoire des contraintes entre Nord-Sud et Est-Ouest pour varier les mains en position NS
+					Inverse aléatoirement Nord et Sud, ainsi qu’Est et Ouest, sans changer de camp.
 				</div>
 			</div>
             
             <div id="constraintSummary" style="display:none; border: 1px solid #3498db; border-radius: 8px; padding: 12px 16px; margin-bottom: 12px; font-size: 14px; line-height: 1.8;"></div>
             
-            <button class="btn btn-success" style="width: auto; font-size:16px; padding:12px 24px;" onclick="generateDeals()">
+            <button id="generateDealsBtn" class="btn btn-success" style="width: auto; font-size:16px; padding:12px 24px;" onclick="generateDeals()">
                 🎲 Générer les donnes
             </button>
-            <button class="btn btn-warning" style="width: auto; font-size:16px; padding:12px 24px;" onclick="addDeals()">
+            <button id="addDealsBtn" class="btn btn-warning" style="width: auto; font-size:16px; padding:12px 24px;" onclick="addDeals()">
                 ➕ Ajouter des donnes
             </button>
         </div>
         
         <div id="resultsPanel" class="panel" style="display:none;">
-            <div class="header-actions">
+            <div class="header-actions results-header">
                 <h2 id="resultsTitle">Donnes générées</h2>
-                <div>
+                <div class="results-actions">
                     <button class="btn btn-primary" onclick="openStatsModal()">📊 Statistiques</button>
                     <span class="dd-action-slot">
                         <button id="ddStartBtn" class="btn btn-secondary" onclick="computeDoubleDummyForAllDeals()">🧮 Calculer le double mort</button>
@@ -780,11 +761,11 @@
     </div>
 
     <script src="sequences.js"></script>
-    <script src="generator.js?v=relation1"></script>
-    <script src="modal.js?v=relation1"></script>
+    <script src="generator.js?v=robustesse-20261215"></script>
+    <script src="modal.js?v=robustesse-20261215"></script>
     <script>var Module = {};</script>
     <script src="dds-lib.js"></script>
-    <script src="dds-controller.js?v=stable-dd-actions"></script>
+    <script src="dds-controller.js?v=robustesse-20261215"></script>
     <script>
 		function toggleDealerSelection() {
 			const isRotating = document.getElementById('rotatingDealer').checked;
