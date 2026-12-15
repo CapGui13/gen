@@ -183,7 +183,7 @@ function updateBiddingForm() {
 // qui peut légitimement être négatif). Une plage négative jointe par un tiret (ex: "-5-2") n'est
 // volontairement pas acceptée : le parseur la confondrait avec une simple plage "5-2" à cause du
 // tiret, donc on préfère demander une syntaxe non ambiguë (espace, valeur seule, ou "+").
-function validateRangeString(value, allowNegative = false) {
+function validateRangeString(value, allowNegative = false, maxValue = allowNegative ? 20 : 40) {
     if (!value || !value.trim()) return { valid: true };
 
     const segments = value.split(/\s+OU\s+/i).map(s => s.trim());
@@ -201,7 +201,14 @@ function validateRangeString(value, allowNegative = false) {
     ];
 
     for (const seg of segments) {
-        if (patterns.some(p => p.test(seg))) continue;
+        if (patterns.some(p => p.test(seg))) {
+            const range = parseRange(seg, maxValue);
+            if (!Number.isFinite(range.min) || !Number.isFinite(range.max) ||
+                range.min < (allowNegative ? -20 : 0) || range.max > maxValue || range.min > range.max) {
+                return { valid: false, reason: '"' + seg + '" : plage inversée ou hors limites' };
+            }
+            continue;
+        }
         if (allowNegative && /^-\d+\s*-\s*-?\d+$/.test(seg)) {
             return { valid: false, reason: `"${seg}" : plage négative par tiret non supportée — utilisez un espace (ex: "-3 5"), une valeur seule ou un "+"` };
         }
@@ -228,26 +235,11 @@ function parseRange(value, defaultMax) {
         return { min: isNaN(min) ? 0 : min, max: defaultMax };
     }
     
-    // Plage avec tiret : "12-14"
-    if (value.includes('-')) {
-        const parts = value.split('-').map(p => p.trim()).filter(p => p !== '');
-        if (parts.length === 2 && !isNaN(parseInt(parts[0])) && !isNaN(parseInt(parts[1]))) {
-            return { min: parseInt(parts[0]), max: parseInt(parts[1]) };
-        }
-    }
-    
-    // Plage avec espace : "12 14"
-    const parts = value.split(/\s+/);
-    if (parts.length === 2 && !isNaN(parseInt(parts[0])) && !isNaN(parseInt(parts[1]))) {
-        return { min: parseInt(parts[0]), max: parseInt(parts[1]) };
-    }
-    
-    // Valeur unique : "12"
-    if (parts.length === 1 && !isNaN(parseInt(parts[0]))) {
-        const val = parseInt(parts[0]);
-        return { min: val, max: val };
-    }
-    
+    // Les plages séparées par un espace gardent le signe des valeurs négatives.
+    const interval = value.match(/^(-?\d+)\s+(-?\d+)$/) || value.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (interval) return { min: Number(interval[1]), max: Number(interval[2]) };
+    if (/^-?\d+$/.test(value)) return { min: Number(value), max: Number(value) };
+
     return { min: 0, max: defaultMax };
 }
 
@@ -987,6 +979,14 @@ function resetBiddingForm() {
 window.addEventListener('keydown', function(event) {
     if (event.key !== 'Escape') return;
     
+    const confirmModal = document.getElementById('confirmDialogModal');
+    const relationModal = document.getElementById('relationConstraintsModal');
+    const distPreset = document.getElementById('distributionPresetModal');
+    const hcpPreset = document.getElementById('hcpPresetModal');
+    if (confirmModal && confirmModal.style.display === 'flex') { resolveConfirmDialog(false); return; }
+    if (distPreset && distPreset.style.display === 'block') { closeDistributionPresetModal(); return; }
+    if (hcpPreset && hcpPreset.style.display === 'block') { closeHcpPresetModal(); return; }
+    if (relationModal && relationModal.style.display === 'block') { closeRelationConstraintsModal(); return; }
     const handModal = document.getElementById('handConstraintsModal');
     const lineModal = document.getElementById('lineConstraintsModal');
     const biddingModal = document.getElementById('biddingSequenceModal');
@@ -1050,6 +1050,55 @@ function exportConstraintsPreset() {
 }
 
 // Importe un fichier JSON de contraintes, en remplaçant les contraintes actuelles (avec confirmation)
+function validateImportedPreset(items, groups) {
+    const object = v => !!v && typeof v === 'object' && !Array.isArray(v);
+    const safeGroup = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(id);
+    const groupIds = new Set();
+    if (!groups.length) return 'Aucun scénario valide.';
+    for (const g of groups) {
+        if (!object(g) || !safeGroup(g.id) || groupIds.has(g.id) || !['AND','OR'].includes(g.operator)) return 'Scénario invalide ou dupliqué.';
+        groupIds.add(g.id);
+    }
+    const singleRange = (v, min, max) => object(v) && Number.isFinite(v.min) && Number.isFinite(v.max) &&
+        v.min >= min && v.max <= max && v.min <= v.max;
+    const range = (v, min, max) => singleRange(v,min,max) || (object(v) && Array.isArray(v.ranges) &&
+        v.ranges.length > 0 && v.ranges.every(r => singleRange(r,min,max)));
+    const suitNames = ['SPADES','HEARTS','DIAMONDS','CLUBS'];
+    const validSuitRanges = (v, keys, max=13) => object(v) && Object.entries(v).every(([k,r]) => keys.includes(k) && range(r,0,max));
+    const validString = v => v === undefined || typeof v === 'string';
+    const distribution = v => v === undefined || (typeof v === 'string' && validateDistributionString(v).valid);
+    const comparison = v => v === undefined || (Array.isArray(v) ? v : [v]).every(x =>
+        typeof x === 'string' && /^(spades|hearts|diamonds|clubs)\s*(>=|>|<=|<|==)\s*(spades|hearts|diamonds|clubs)$/.test(x));
+    const branchValid = o => object(o) && ['hcp','hl','hld','spades','hearts','diamonds','clubs'].every(k => o[k] === undefined ||
+        (Array.isArray(o[k]) && o[k].length === 2 && singleRange({min:o[k][0],max:o[k][1]},0,['hcp','hl','hld'].includes(k)?40:13))) &&
+        distribution(o.distribution) && validString(o.excludeDistributions) && comparison(o.suitComparison) &&
+        (o.pointType === undefined || ['hcp','hl','hld'].includes(o.pointType));
+    const itemIds = new Set();
+    for (let i=0; i<items.length; i++) {
+        const c = items[i];
+        const fail = 'Contrainte ' + (i+1) + ' invalide.';
+        if (!object(c) || !Number.isFinite(c.id) || itemIds.has(c.id)) return fail;
+        itemIds.add(c.id);
+        if (c.groupId != null && !groupIds.has(c.groupId)) return 'Contrainte ' + (i+1) + ' : scénario inexistant.';
+        if (c.operator != null && !['AND','OR'].includes(c.operator)) return fail;
+        if (c.type === 'relation') { if (!validRelationConstraint(c)) return fail; continue; }
+        if (c.type === 'line') {
+            if (!['NS','EW'].includes(c.line) || (c.pointType && !['hcp','hl'].includes(c.pointType)) ||
+                (c.hcp != null && !range(c.hcp,0,40)) || (c.fits != null && !validSuitRanges(c.fits,[...suitNames,'ANY'],26)) ||
+                (c.noMajorFit != null && typeof c.noMajorFit !== 'boolean')) return fail;
+        } else if (c.type === 'hand' || c.type === undefined) {
+            if (!['N','E','S','W'].includes(c.position) || (c.pointType && !['hcp','hl','hld'].includes(c.pointType)) ||
+                !validSuitRanges(c.suits,suitNames) || !suitNames.every(k=>Object.hasOwn(c.suits,k)) ||
+                !distribution(c.distributions) || !validString(c.excludeDistributions) || !comparison(c.suitComparison) ||
+                !validString(c.biddingSequence) || !validString(c.biddingRole)) return fail;
+            if (c.OR !== undefined) {
+                if (!Array.isArray(c.OR) || !c.OR.length || !c.OR.every(branchValid)) return fail;
+            } else if (!range(c.hcp,0,40)) return fail;
+        } else return fail;
+        if (c.krDelta != null && !range(c.krDelta,-20,20)) return fail;
+    }
+    return '';
+}
 function importConstraintsPreset(event) {
     const file = event.target.files[0];
     if (!file) return;
@@ -1086,8 +1135,9 @@ function importConstraintsPreset(event) {
             return;
         }
         
-        if (importedConstraints.some(c => c && c.type === 'relation' && !validRelationConstraint(c))) {
-            alert('Le fichier contient une contrainte relationnelle invalide.');
+        const validationError = validateImportedPreset(importedConstraints, importedGroups);
+        if (validationError) {
+            alert('Import refusé : ' + validationError);
             event.target.value = '';
             return;
         }
@@ -1107,7 +1157,7 @@ function importConstraintsPreset(event) {
         // Les contraintes sans groupId (venant de l'ancien format, ou d'un export antérieur
         // à cette fonctionnalité) rejoignent le premier scénario importé.
         const firstImportedGroupId = importedGroups[0].id;
-        importedConstraints.forEach(c => { if (!c.groupId) c.groupId = firstImportedGroupId; });
+        importedConstraints.forEach(c => { if (!c.groupId) c.groupId = firstImportedGroupId; if (!c.type) c.type = 'hand'; });
 
         constraints = importedConstraints;
         constraintGroups = importedGroups;
@@ -1115,6 +1165,7 @@ function importConstraintsPreset(event) {
         renderConstraints();
         event.target.value = '';
     };
+    reader.onerror = () => { alert('Impossible de lire le fichier.'); event.target.value = ''; };
     reader.readAsText(file);
 }
 
@@ -1127,7 +1178,7 @@ function rangeToInputText(range, defaultMax) {
         if (r.min === r.max) return `${r.min}`;
         if (r.min === 0) return `${r.max}-`;
         if (r.max === defaultMax) return `${r.min}+`;
-        return `${r.min}-${r.max}`;
+        return r.min < 0 || r.max < 0 ? `${r.min} ${r.max}` : `${r.min}-${r.max}`;
     };
     
     if (range.ranges) {
@@ -1292,6 +1343,7 @@ function formatRangeValue(range, defaultMax) {
 
 // Indique si une plage représente une contrainte active (≠ "tout autorisé")
 function isRangeActive(range, defaultMax) {
+    if (!range) return false;
     if (range.ranges) return true;
     return range.min > 0 || range.max < defaultMax;
 }
@@ -1380,7 +1432,11 @@ function renderRelationItems(items) {
     }).join('');
 }
 
-function getConstraintText(c) {
+function escapeConstraintText(value) {
+    return String(value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+function getConstraintText(c) { return escapeConstraintText(getRawConstraintText(c)); }
+function getRawConstraintText(c) {
     if (c.type === 'relation') return relationText(c);
     if (c.type === 'line') {
         const pointTypeLabel = c.pointType === 'hl' ? 'HL' : 'HCP';
@@ -1852,11 +1908,15 @@ function initDistributionPresets() {
 // Affiche/masque un message d'erreur sous le champ si la valeur saisie n'est pas dans un format
 // reconnu (Points, longueur de couleur, fit, delta K&R...) — même mécanisme que
 // validateDistributionField ci-dessous, généralisé à tous les champs numériques de contrainte.
+function maxForConstraintField(id, allowNegative) {
+    if (allowNegative) return 20;
+    return /(?:spades|hearts|diamonds|clubs|fit)/i.test(id) ? 13 : 40;
+}
 function validateRangeField(inputId, allowNegative = false) {
     const input = document.getElementById(inputId);
     if (!input) return true;
 
-    const { valid, reason } = validateRangeString(input.value, allowNegative);
+    const { valid, reason } = validateRangeString(input.value, allowNegative, maxForConstraintField(inputId, allowNegative));
     const container = input.closest('.dist-preset-wrapper') || input;
     let errorEl = document.getElementById(`${inputId}-error`);
 
@@ -1929,7 +1989,7 @@ function collectRangeErrors(fieldsWithLabels) {
     for (const { id, label, allowNegative } of fieldsWithLabels) {
         const el = document.getElementById(id);
         if (!el) continue;
-        const { valid, reason } = validateRangeString(el.value, allowNegative);
+        const { valid, reason } = validateRangeString(el.value, allowNegative, maxForConstraintField(id, allowNegative));
         if (!valid) errors.push(`${label} : ${reason}`);
     }
     return errors;
