@@ -103,7 +103,7 @@ function contractScoreFromTrickPoints(trickPts, level, vulnerable) {
 // "partielle", qui n'a pas de prime notable : on y marque uniquement la ou les meilleures cases,
 // sans dégradé secondaire pour les autres partielles.
 function computeDDScores(table, dealIdx) {
-    const { vulnerable } = getDealerAndVulnerability(dealIdx + 1);
+    const { vulnerable } = typeof getDealMetadata === 'function' ? getDealMetadata(generatedDeals[dealIdx], dealIdx + 1) : getDealerAndVulnerability(dealIdx + 1);
     const nsVuln = (vulnerable === 'NS' || vulnerable === 'Both');
     const ewVuln = (vulnerable === 'EW' || vulnerable === 'Both');
 
@@ -241,6 +241,7 @@ function applyDealFilter() {
 
     let visibleCount = 0;
     let pendingCount = 0;
+    let runningCount = 0;
 
     generatedDeals.forEach((deal, idx) => {
         const card = document.getElementById(`deal-card-${idx}`);
@@ -248,7 +249,7 @@ function applyDealFilter() {
         const visible = dealMeetsSlamFilter(deal, mode);
         card.style.display = visible ? '' : 'none';
         if (visible) visibleCount++;
-        if (mode !== 'all' && !deal._ddTable) pendingCount++;
+        if (mode !== 'all' && !deal._ddTable) { pendingCount++; if (ddInFlight.has(idx)) runningCount++; }
     });
 
     const countEl = document.getElementById('dealFilterCount');
@@ -257,7 +258,8 @@ function applyDealFilter() {
         countEl.textContent = '';
     } else {
         let txt = `${visibleCount} / ${generatedDeals.length} donne(s) affichée(s)`;
-        if (pendingCount > 0) txt += ` — ${pendingCount} en attente de calcul`;
+        if (runningCount > 0) txt += ` — ${runningCount} en cours de calcul`;
+        if (pendingCount > runningCount) txt += ` — ${pendingCount - runningCount} non calculée(s)`;
         countEl.textContent = txt;
     }
 }
@@ -274,7 +276,7 @@ let ddMainThreadRunning = false;
 
 let ddQueue = [];                // file d'attente partagée : { id, pbn }
 const ddInFlight = new Set();    // ids actuellement en file ou en cours de calcul (anti-doublon)
-const ddItemGeneration = new Map(); // id -> génération de donnes au moment de la mise en file
+const ddItemGeneration = new Map(); // id -> objet tâche unique (identité et génération)
 let ddCurrentGenerationId = 0;   // incrémenté à chaque nouvelle génération de donnes
 
 // Suivi de progression pour le job global ("Calculer le double mort" pour toutes les donnes) ;
@@ -312,8 +314,8 @@ function ensureWorkerPool(size) {
     while (ddWorkerPool.length < size) {
         const idx = ddWorkerPool.length;
         const worker = new Worker('dds-worker.js');
-        worker.onmessage = (event) => handleWorkerMessage(idx, event.data);
-        worker.onerror = (event) => handleWorkerFatal(idx, event && event.message);
+        worker.onmessage = (event) => { if (ddWorkerPool[idx] === worker) handleWorkerMessage(idx, event.data); };
+        worker.onerror = (event) => { if (ddWorkerPool[idx] === worker) handleWorkerFatal(idx, event && event.message); };
         ddWorkerPool.push(worker);
         ddWorkerBusy.push(false);
     }
@@ -372,6 +374,13 @@ function ddLoadingHTML(label) {
     return `<div class="dd-table-placeholder">⏳ ${label || 'Calcul...'}</div>`;
 }
 
+function ddCardContent(deal, idx) {
+    if (deal._ddTable) return buildDDTableHTML(deal._ddTable, idx);
+    if (ddInFlight.has(idx)) return ddLoadingHTML('Calcul...');
+    if (deal._ddError) return '<div class="dd-table-error">Erreur de calcul</div>' + ddPlaceholderHTML(idx);
+    return ddPlaceholderHTML(idx);
+}
+
 function ensureDDProgressElement() {
     let bar = document.getElementById('ddProgressBar');
     if (bar) return bar;
@@ -407,7 +416,7 @@ function updateDDProgress() {
     } else {
         bar.style.display = 'block';
         setDDBatchButtonState(true);
-        const modeSuffix = ddWorkerPoolFailed ? ' (mode séquentiel, un seul cœur)' : '';
+        const modeSuffix = ddServerFailed && ddWorkerPoolFailed ? ' (mode séquentiel, un seul cœur)' : '';
         bar.textContent = `⏳ Calcul du double mort...${modeSuffix} ${ddBatchDone} / ${ddBatchTotal}`;
     }
 }
@@ -427,8 +436,7 @@ function notifyDDFallback(reason) {
     const banner = document.createElement('div');
     banner.className = 'dd-fallback-notice';
     banner.innerHTML = `
-        ⚠️ Double mort calculé sur un seul cœur (Web Workers indisponibles en ouverture directe du fichier).
-        Pour accélérer, lance la page via un serveur local (ex : <code>python3 -m http.server</code>) au lieu du double-clic.
+        ⚠️ Repli sur le calcul local du double mort. Si les Web Workers sont indisponibles, le calcul se fait sur un seul cœur.
         <button type="button" class="dd-fallback-notice-close" onclick="this.parentElement.remove()">✕</button>
     `;
     const actions = document.querySelector('#resultsPanel .header-actions');
@@ -445,227 +453,207 @@ const DD_SERVER_URL = 'https://api-gen-beta.vercel.app/api/dds';
 const DD_SERVER_CHUNK_SIZE = 10;    // donnes par requête HTTP
 const DD_SERVER_MAX_CONCURRENT = 4; // requêtes HTTP simultanées
 let ddServerFailed = false;
-let ddServerInFlight = 0;
+const ddServerRequests = new Set();
+const DD_SERVER_TIMEOUT_MS = 60000;
+let ddIdleTimer = null;
 
+// Une tâche est identifiée par son objet, et non uniquement par l'index réutilisable.
+function isCurrentDDItem(item) {
+    return !!item && item.generation === ddCurrentGenerationId &&
+        ddItemGeneration.get(item.id) === item && generatedDeals[item.id] === item.deal;
+}
+function isValidDDTable(table) {
+    return !!table && STRAIN_ORDER.every(s => table[s] &&
+        DD_POSITIONS.every(p => Number.isInteger(table[s][p]) && table[s][p] >= 0 && table[s][p] <= 13));
+}
 function dispatchServer() {
-    while (ddServerInFlight < DD_SERVER_MAX_CONCURRENT && ddQueue.length > 0) {
-        const chunk = ddQueue.splice(0, DD_SERVER_CHUNK_SIZE);
-        ddServerInFlight++;
-        sendServerChunk(chunk);
+    while (ddServerRequests.size < DD_SERVER_MAX_CONCURRENT && ddQueue.length > 0) {
+        const chunk = ddQueue.splice(0, DD_SERVER_CHUNK_SIZE).filter(isCurrentDDItem);
+        if (!chunk.length) continue;
+        const controller = new AbortController();
+        const request = { controller, chunk };
+        ddServerRequests.add(request);
+        sendServerChunk(request);
     }
 }
-
-async function sendServerChunk(chunk) {
+async function sendServerChunk(request) {
+    const { controller, chunk } = request;
+    const timeout = setTimeout(() => controller.abort(), DD_SERVER_TIMEOUT_MS);
     try {
         const response = await fetch(DD_SERVER_URL, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
             body: JSON.stringify({ items: chunk.map(c => ({ id: c.id, pbn: c.pbn })) })
         });
         if (!response.ok) throw new Error('HTTP ' + response.status);
         const data = await response.json();
-        for (const r of data.results) {
-            applyResult(r.id, r.table || null, r.error || null);
+        if (!ddServerRequests.has(request)) return;
+        if (!Array.isArray(data.results)) throw new Error('Réponse DDS invalide');
+        const byId = new Map(data.results.filter(r => r && typeof r === 'object').map(r => [r.id, r]));
+        for (const item of chunk) {
+            if (!isCurrentDDItem(item)) continue;
+            const result = byId.get(item.id);
+            if (!result || (!isValidDDTable(result.table) && !result.error)) {
+                throw new Error('Résultat DDS absent ou invalide');
+            }
+            applyResult(item, result.table || null, result.error || null);
         }
     } catch (err) {
-        // Serveur injoignable (hors-ligne, panne, mauvaise URL...) : on abandonne le
-        // chemin serveur pour le reste de la session et on repasse ce lot (et tout le
-        // reste de la file) au calcul local (Workers ou fil principal).
-        console.warn(
-            `[double mort] Serveur de calcul injoignable (${err && err.message ? err.message : err}) — ` +
-            `repli sur le calcul local.`
-        );
-        ddServerFailed = true;
-        notifyDDFallback('serveur de calcul injoignable : ' + (err && err.message ? err.message : String(err)));
-        ddQueue.unshift(...chunk);
+        if (!ddServerRequests.has(request)) return; // annulation explicite : aucun repli
+        const remaining = chunk.filter(isCurrentDDItem);
+        if (remaining.length) {
+            ddServerFailed = true;
+            notifyDDFallback('serveur indisponible : ' + String(err));
+            ddQueue.unshift(...remaining);
+        }
     } finally {
-        ddServerInFlight--;
-        dispatch(); // relance : vers le serveur si un slot se libère, sinon vers le repli local
+        clearTimeout(timeout);
+        ddServerRequests.delete(request);
+        dispatch();
     }
 }
 
-// ===== File d'attente partagée (répartition serveur / local) =====
-
-// Ajoute des donnes à la file et lance/poursuit leur traitement.
-// trackBatch : si vrai, ces donnes comptent dans la barre de progression globale.
 function enqueueDDItems(items, trackBatch) {
-    if (items.length === 0) return;
-
+    if (!items.length) return;
     if (trackBatch) {
         ddBatchActive = true;
         ensureDDProgressElement();
         updateDDProgress();
     }
-
-    for (const item of items) {
-        if (ddInFlight.has(item.id)) continue; // déjà en file ou en cours, pas de doublon
+    for (const input of items) {
+        if (ddInFlight.has(input.id)) continue;
+        const item = { ...input, generation: ddCurrentGenerationId, deal: generatedDeals[input.id] };
+        delete item.deal._ddError;
         ddInFlight.add(item.id);
-        ddItemGeneration.set(item.id, ddCurrentGenerationId);
+        ddItemGeneration.set(item.id, item);
         ddQueue.push(item);
     }
-
+    scheduleDealFilter();
     dispatch();
 }
 
-function dispatch() {
-    if (ddQueue.length === 0) return;
-
-    if (DD_SERVER_URL && !ddServerFailed) {
-        dispatchServer();
-        return;
-    }
-
-    if (ddWorkerPoolFailed) {
-        dispatchMainThread();
-        return;
-    }
-
-    // La taille du pool grandit selon le travail en attente, sans jamais dépasser le
-    // plafond (cœurs disponibles, max 8) ni redescendre.
-    const desired = Math.min(getMaxPoolSize(), Math.max(ddWorkerPool.length, ddQueue.length));
-    try {
-        ensureWorkerPool(desired);
-    } catch (err) {
-        // new Worker(...) a levé une exception synchrone (ex : sécurité file://)
-        ddWorkerPoolFailed = true;
-        ddWorkerPool = [];
-        ddWorkerBusy = [];
-        notifyDDFallback('échec de création des Web Workers : ' + (err && err.message ? err.message : String(err)));
-        dispatchMainThread();
-        return;
-    }
-
-    for (let i = 0; i < ddWorkerPool.length && ddQueue.length > 0; i++) {
-        if (ddWorkerBusy[i]) continue;
-        const item = ddQueue.shift();
-        ddWorkerBusy[i] = true;
-        ddWorkerPool[i].postMessage({ type: 'solve', id: item.id, pbn: item.pbn });
-    }
-}
-
-function handleWorkerMessage(workerIndex, msg) {
-    if (!msg) return;
-
-    if (msg.type === 'fatal') {
-        handleWorkerFatal(workerIndex, msg.message);
-        return;
-    }
-
-    ddWorkerBusy[workerIndex] = false;
-
-    if (msg.type === 'result') {
-        applyResult(msg.id, msg.table, null);
-    } else if (msg.type === 'error') {
-        applyResult(msg.id, null, msg.message);
-    }
-
-    dispatch(); // ce worker est libre : lui donner la suite de la file s'il y en a
-}
-
-function handleWorkerFatal(workerIndex, message) {
-    // Un worker n'a pas pu charger dds-lib.js (ex: sécurité file://) : on abandonne tout
-    // le pool et on repasse toute la file d'attente au calcul sur le fil principal.
-    if (ddWorkerPoolFailed) return;
-    ddWorkerPoolFailed = true;
+function releaseDDWorkers() {
     ddWorkerPool.forEach(w => w.terminate());
     ddWorkerPool = [];
     ddWorkerBusy = [];
-    notifyDDFallback(message || 'erreur d\'un Web Worker en cours d\'exécution');
+}
+function scheduleDDIdleRelease() {
+    if (ddIdleTimer !== null) clearTimeout(ddIdleTimer);
+    ddIdleTimer = null;
+    if (!ddWorkerPool.length || ddQueue.length || ddWorkerBusy.some(Boolean)) return;
+    ddIdleTimer = setTimeout(() => {
+        ddIdleTimer = null;
+        if (!ddQueue.length && !ddWorkerBusy.some(Boolean)) releaseDDWorkers();
+    }, 20000);
+}
+function dispatch() {
+    if (ddIdleTimer !== null) { clearTimeout(ddIdleTimer); ddIdleTimer = null; }
+    if (!ddQueue.length) { scheduleDDIdleRelease(); return; }
+    if (DD_SERVER_URL && !ddServerFailed) { dispatchServer(); return; }
+    if (ddWorkerPoolFailed) { dispatchMainThread(); return; }
+    const desired = Math.min(getMaxPoolSize(), Math.max(ddWorkerPool.length, ddQueue.length));
+    try { ensureWorkerPool(desired); }
+    catch (err) { handleWorkerFatal(-1, String(err)); return; }
+    for (let i = 0; i < ddWorkerPool.length && ddQueue.length; i++) {
+        if (ddWorkerBusy[i]) continue;
+        const item = ddQueue.shift();
+        if (!isCurrentDDItem(item)) { i--; continue; }
+        ddWorkerBusy[i] = item;
+        try { ddWorkerPool[i].postMessage({ type: 'solve', id: item.id, pbn: item.pbn }); }
+        catch (err) { handleWorkerFatal(i, String(err)); return; }
+    }
+}
+function handleWorkerMessage(workerIndex, msg) {
+    if (!msg) return;
+    if (msg.type === 'fatal') { handleWorkerFatal(workerIndex, msg.message); return; }
+    const item = ddWorkerBusy[workerIndex];
+    if (!item || msg.id !== item.id || !['result','error'].includes(msg.type)) return;
+    ddWorkerBusy[workerIndex] = false;
+    applyResult(item, msg.type === 'result' ? msg.table : null, msg.message);
+    dispatch();
+}
+function handleWorkerFatal(workerIndex, message) {
+    if (ddWorkerPoolFailed) return;
+    ddWorkerPoolFailed = true;
+    const retry = ddWorkerBusy.filter(isCurrentDDItem);
+    releaseDDWorkers();
+    ddQueue.unshift(...retry);
+    notifyDDFallback(message || 'erreur Web Worker');
     dispatchMainThread();
 }
 
-// --- Repli fil principal (sans Worker), même file d'attente partagée ---
-// On utilise requestIdleCallback quand il est disponible pour ne travailler que pendant
-// les temps morts du navigateur ; sinon setTimeout(0) avec un budget dur par tranche,
-// pour ne jamais geler l'interface même sur un calcul long.
 const ddScheduleIdle = (typeof requestIdleCallback === 'function')
     ? (cb) => requestIdleCallback(cb, { timeout: 200 })
     : (cb) => setTimeout(() => cb({ timeRemaining: () => 0, didTimeout: true }), 0);
-
 function dispatchMainThread() {
     if (ddMainThreadRunning) return;
     ddMainThreadRunning = true;
     ddScheduleIdle(stepMainThread);
 }
-
 function stepMainThread() {
-    const BATCH_BUDGET_MS = 32; // borne dure par tranche, même si le temps mort signalé est long
     const start = Date.now();
-    while (ddQueue.length > 0 && Date.now() - start < BATCH_BUDGET_MS) {
-        const { id, pbn } = ddQueue.shift();
+    while (ddQueue.length && Date.now() - start < 32) {
+        const item = ddQueue.shift();
+        if (!isCurrentDDItem(item)) continue;
         try {
-            const raw = Module.cwrap('generateDDTable', 'string', ['string'])(pbn);
-            applyResult(id, JSON.parse(raw), null);
-        } catch (err) {
-            applyResult(id, null, err && err.message ? err.message : String(err));
-        }
+            const raw = Module.cwrap('generateDDTable', 'string', ['string'])(item.pbn);
+            applyResult(item, JSON.parse(raw), null);
+        } catch (err) { applyResult(item, null, String(err)); }
     }
-
-    if (ddQueue.length > 0) {
-        ddScheduleIdle(stepMainThread);
-    } else {
-        ddMainThreadRunning = false;
-    }
+    if (ddQueue.length) ddScheduleIdle(stepMainThread);
+    else ddMainThreadRunning = false;
 }
 
-// --- Application d'un résultat, quelle que soit sa provenance (worker ou fil principal) ---
-function applyResult(id, table, errorMessage) {
+let ddFilterFrame = null;
+function scheduleDealFilter() {
+    const select = document.getElementById('dealSlamFilter');
+    if (!select || select.value === 'all' || ddFilterFrame !== null) return;
+    ddFilterFrame = requestAnimationFrame(() => { ddFilterFrame = null; applyDealFilter(); });
+}
+function applyResult(item, table, errorMessage) {
+    if (!isCurrentDDItem(item)) return;
+    const id = item.id;
     ddInFlight.delete(id);
-    const itemGeneration = ddItemGeneration.get(id);
     ddItemGeneration.delete(id);
-
-    if (itemGeneration !== ddCurrentGenerationId) return; // donne d'une génération précédente : on ignore
-
+    if (!isValidDDTable(table)) table = null;
     if (ddBatchActive) {
         ddBatchDone++;
         if (!table) ddBatchFailed++;
     }
-
     if (table) {
-        generatedDeals[id]._ddTable = table;
-        setDDCellContent(id, buildDDTableHTML(table, id));
+        item.deal._ddTable = table;
+        delete item.deal._ddError;
     } else {
-        setDDCellContent(id, '<div class="dd-table-error">Erreur de calcul</div>');
+        item.deal._ddError = true;
+        console.warn('[double mort] erreur', id, errorMessage || 'table invalide');
     }
-
+    setDDCellContent(id, ddCardContent(item.deal, id));
     if (ddBatchActive) updateDDProgress();
-
-    // La donne vient peut-être de devenir éligible (ou non) au filtre par palier actif.
-    applyDealFilter();
+    scheduleDealFilter();
 }
 
-// ===== Annulation du calcul du double mort =====
-//
-// Arrête tout calcul du double mort en cours ou en attente : vide la file, termine
-// immédiatement les Workers actifs (le calcul DD est sans état — un Worker relancé plus tard
-// repart de zéro proprement) et laisse le repli mono-thread s'éteindre de lui-même (sa boucle
-// vérifie ddQueue à chaque tranche : la file étant vidée ici, elle s'arrête au prochain passage
-// sans autre intervention). Les donnes dont le calcul était en vol reviennent au placeholder
-// "🧮 Calculer" plutôt que de rester bloquées en "⏳ Calcul...".
-function cancelDoubleDummyBatch() {
+function clearDDJobs() {
+    ddCurrentGenerationId++;
     ddQueue = [];
-
-    if (ddWorkerPool.length > 0) {
-        ddWorkerPool.forEach(w => w.terminate());
-        ddWorkerPool = [];
-        ddWorkerBusy = [];
-    }
-
-    for (const id of ddInFlight) {
-        setDDCellContent(id, ddPlaceholderHTML(id));
-    }
+    for (const request of ddServerRequests) request.controller.abort();
+    ddServerRequests.clear();
+    if (ddIdleTimer !== null) clearTimeout(ddIdleTimer);
+    ddIdleTimer = null;
+    releaseDDWorkers();
     ddInFlight.clear();
     ddItemGeneration.clear();
-
-    // Nouvelle génération logique : tout résultat tardif d'un calcul déjà en vol (peu probable
-    // après terminate(), mais possible côté fil principal) sera ignoré par applyResult().
-    ddCurrentGenerationId++;
-
     ddBatchActive = false;
     ddBatchTotal = 0;
     ddBatchDone = 0;
     ddBatchFailed = 0;
-
+    setDDBatchButtonState(false);
+}
+function cancelDoubleDummyBatch() {
+    const pending = Array.from(ddInFlight);
+    clearDDJobs();
+    for (const id of pending) {
+        if (generatedDeals[id]) setDDCellContent(id, ddCardContent(generatedDeals[id], id));
+    }
     const bar = document.getElementById('ddProgressBar');
     if (bar) {
         bar.textContent = '⏹ Calcul du double mort arrêté';
@@ -674,8 +662,6 @@ function cancelDoubleDummyBatch() {
             if (bar.textContent.startsWith('⏹')) bar.style.display = 'none';
         }, 3000);
     }
-    setDDBatchButtonState(false);
-
     applyDealFilter();
 }
 
@@ -684,15 +670,7 @@ function cancelDoubleDummyBatch() {
 // À appeler une fois par nouvelle génération de donnes (dans renderDeals), pour repartir
 // sur une file propre et ignorer tout résultat en vol appartenant à l'ancien lot de donnes.
 function resetDoubleDummyForNewGeneration() {
-    ddCurrentGenerationId++;
-    ddQueue = [];
-    ddInFlight.clear();
-    ddItemGeneration.clear();
-    ddBatchTotal = 0;
-    ddBatchDone = 0;
-    ddBatchFailed = 0;
-    ddBatchActive = false;
-    setDDBatchButtonState(false);
+    clearDDJobs();
     const bar = document.getElementById('ddProgressBar');
     if (bar) bar.style.display = 'none';
 
@@ -708,7 +686,7 @@ function resetDoubleDummyForNewGeneration() {
 // Calcule le double mort pour toutes les donnes générées qui n'ont pas encore de résultat
 // (bouton global "🧮 Calculer le double mort"). Les donnes déjà calculées sont laissées telles quelles.
 function computeDoubleDummyForAllDeals() {
-    if (!generatedDeals || generatedDeals.length === 0) return;
+    if (ddBatchActive || !generatedDeals || generatedDeals.length === 0) return;
 
     const items = generatedDeals
         .map((deal, idx) => ({ deal, idx }))
@@ -732,7 +710,7 @@ function computeDoubleDummyForAllDeals() {
 // Ne relance rien si le résultat est déjà disponible.
 function computeDoubleDummyForDeal(idx) {
     if (!generatedDeals || !generatedDeals[idx]) return;
-    if (generatedDeals[idx]._ddTable) return;
+    if (generatedDeals[idx]._ddTable || ddInFlight.has(idx)) return;
 
     setDDCellContent(idx, ddLoadingHTML('Calcul...'));
     enqueueDDItems([{ id: idx, pbn: dealToPBNString(generatedDeals[idx]) }], false);
