@@ -78,9 +78,9 @@ function cancelHandConstraintsModal() {
         pendingEditBackup = null;
         renderConstraints();
     } else if (pendingOrTarget && pendingOrTarget.type === 'hand') {
-        const siblings = constraints.filter(c => c.type === 'hand' && c.position === pendingOrTarget.position && c.operator === 'OR');
-        if (siblings.length === 1) {
-            siblings[0].operator = 'AND';
+        const original = constraints.find(c => c.id === pendingOrTarget.convertedFromAndId);
+        if (original && original.operator === 'OR') {
+            original.operator = 'AND';
             renderConstraints();
         }
     }
@@ -119,9 +119,9 @@ function cancelLineConstraintsModal() {
         pendingEditBackup = null;
         renderConstraints();
     } else if (pendingOrTarget && pendingOrTarget.type === 'line') {
-        const siblings = constraints.filter(c => c.type === 'line' && c.line === pendingOrTarget.line && c.operator === 'OR');
-        if (siblings.length === 1) {
-            siblings[0].operator = 'AND';
+        const original = constraints.find(c => c.id === pendingOrTarget.convertedFromAndId);
+        if (original && original.operator === 'OR') {
+            original.operator = 'AND';
             renderConstraints();
         }
     }
@@ -495,9 +495,13 @@ function saveHandConstraints() {
         const krdelta = document.getElementById(`modal-${pos}-krdelta`).value;
         const dist = document.getElementById(`modal-${pos}-dist`).value;
         
-        if (spades || hearts || diamonds || clubs || hcp || krdelta || dist) {
+        const original = originalByPosition[positionNames[pos]];
+        // Préserver les restrictions non représentées dans le formulaire (p. ex.
+        // les exclusions de formes et les comparaisons de longueurs).
+        if (spades || hearts || diamonds || clubs || hcp || krdelta || dist || original?.excludeDistributions || original?.suitComparison) {
             const constraint = {
-                id: Date.now() + Math.random(),
+                ...(original || {}),
+                id: original?.id ?? (Date.now() + Math.random()),
                 type: 'hand',
                 position: positionNames[pos],
                 operator: isAddingOrVariant ? 'OR' : 'AND',
@@ -513,11 +517,6 @@ function saveHandConstraints() {
                 },
                 distributions: dist.trim()
             };
-            const original = originalByPosition[positionNames[pos]];
-            if (original && original.biddingSequence) {
-                constraint.biddingSequence = original.biddingSequence;
-                constraint.biddingRole = original.biddingRole;
-            }
             constraints.push(constraint);
         } else if (isAddingOrVariant) {
             alert('Veuillez remplir au moins un champ pour créer la variante OU.');
@@ -564,6 +563,11 @@ function saveLineConstraints() {
     const isAddingOrVariant = pendingOrTarget && pendingOrTarget.type === 'line';
     const lines = isAddingOrVariant ? [pendingOrTarget.line.toLowerCase()] : allLines;
 
+    const originalByLine = {};
+    if (pendingEditBackup?.type === 'line') {
+        for (const original of pendingEditBackup.constraints) originalByLine[original.line] = original;
+    }
+
     // Valider la syntaxe des champs numériques (Points, fits) avant toute création de contrainte
     const rangeFieldsToCheck = lines.flatMap(line => [
         { id: `line-${line}-hcp`, label: `${lineNames[line]} (Points)`, allowNegative: false },
@@ -592,8 +596,10 @@ function saveLineConstraints() {
         const noMajorFit = document.getElementById(`line-${line}-no-major-fit`).checked;
         
         if (hcp || krdelta || spadesFit || heartsFit || diamondsFit || clubsFit || anyFit || noMajorFit) {
+            const original = originalByLine[lineNames[line]];
             const constraint = {
-                id: Date.now() + Math.random(),
+                ...(original || {}),
+                id: original?.id ?? (Date.now() + Math.random()),
                 type: 'line',
                 line: lineNames[line],
                 operator: isAddingOrVariant ? 'OR' : 'AND',
@@ -1015,9 +1021,11 @@ function addOrVariantHand(id) {
     const c = constraints.find(x => x.id === id);
     if (!c || c.type !== 'hand') return;
     
+    const convertedFromAndId = c.operator !== 'OR' ? c.id : null;
     c.operator = 'OR';
     activeGroupId = c.groupId || defaultGroupId();
-    pendingOrTarget = { type: 'hand', position: c.position };
+    pendingOrTarget = { type: 'hand', position: c.position, convertedFromAndId };
+    clearHandConstraintForm();
     renderConstraints();
     openHandConstraintsModal();
 }
@@ -1027,9 +1035,11 @@ function addOrVariantLine(id) {
     const c = constraints.find(x => x.id === id);
     if (!c || c.type !== 'line') return;
     
+    const convertedFromAndId = c.operator !== 'OR' ? c.id : null;
     c.operator = 'OR';
     activeGroupId = c.groupId || defaultGroupId();
-    pendingOrTarget = { type: 'line', line: c.line };
+    pendingOrTarget = { type: 'line', line: c.line, convertedFromAndId };
+    clearLineConstraintForm();
     renderConstraints();
     openLineConstraintsModal();
 }
@@ -1181,8 +1191,8 @@ function importConstraintsPreset(event) {
 function rangeToInputText(range, defaultMax) {
     if (!range) return '';
     
-    const single = (r) => {
-        if (r.min === 0 && r.max === defaultMax) return '';
+    const single = (r, inAlternatives = false) => {
+        if (r.min === 0 && r.max === defaultMax) return inAlternatives ? `0-${defaultMax}` : '';
         if (r.min === r.max) return `${r.min}`;
         if (r.min === 0) return `${r.max}-`;
         if (r.max === defaultMax) return `${r.min}+`;
@@ -1190,7 +1200,7 @@ function rangeToInputText(range, defaultMax) {
     };
     
     if (range.ranges) {
-        return range.ranges.map(single).join(' OU ');
+        return range.ranges.map(r => single(r, true)).join(' OU ');
     }
     return single(range);
 }
@@ -1201,23 +1211,32 @@ function rangeToInputText(range, defaultMax) {
 // HCP 12-14 ET HCP 15+ sur la même position). Si explicitSiblings est fourni (cas d'édition
 // d'une variante OU précise), on charge exactement cette liste au lieu de chercher par groupe.
 // Renvoie true si des contraintes ont été trouvées et chargées, false si le formulaire reste vide.
-function loadHandConstraintsGroupIntoForm(gid, explicitSiblings) {
-    const siblings = explicitSiblings || constraints.filter(x => x.type === 'hand' && x.operator !== 'OR' && (x.groupId || defaultGroupId()) === gid);
-
-    // On repart de champs vides pour éviter qu'une saisie non sauvegardée d'une précédente
-    // ouverture de la modal ne traîne sur une position qu'on ne réédite pas ici.
+function editableHandSiblings(candidates) {
+    // Une seule contrainte simple par position peut être représentée.
+    const simpleCandidates = candidates.filter(c => !Array.isArray(c.OR));
+    return simpleCandidates.filter(c => simpleCandidates.filter(x => x.position === c.position).length === 1);
+}
+function clearConstraintInput(id) {
+    const input = document.getElementById(id);
+    input.value = '';
+    input.classList.remove('input-error');
+    document.getElementById(`${id}-error`)?.remove?.();
+}
+function clearHandConstraintForm() {
+    // Éviter qu'une saisie annulée ne soit reprise dans une nouvelle alternative.
     ['n', 'e', 's', 'w'].forEach(pos => {
-        document.getElementById(`modal-${pos}-hcp`).value = '';
-        document.getElementById(`modal-${pos}-krdelta`).value = '';
-        document.getElementById(`modal-${pos}-spades`).value = '';
-        document.getElementById(`modal-${pos}-hearts`).value = '';
-        document.getElementById(`modal-${pos}-diamonds`).value = '';
-        document.getElementById(`modal-${pos}-clubs`).value = '';
-        document.getElementById(`modal-${pos}-dist`).value = '';
+        for (const field of ['hcp', 'krdelta', 'spades', 'hearts', 'diamonds', 'clubs', 'dist']) {
+            clearConstraintInput(`modal-${pos}-${field}`);
+        }
         const hcpRadio = document.querySelector(`input[name="hand-${pos}-pointType"][value="hcp"]`);
         if (hcpRadio) hcpRadio.checked = true;
     });
 
+}
+function loadHandConstraintsGroupIntoForm(gid, explicitSiblings) {
+    const candidates = explicitSiblings || constraints.filter(x => x.type === 'hand' && x.operator !== 'OR' && (x.groupId || defaultGroupId()) === gid);
+    const siblings = editableHandSiblings(candidates);
+    clearHandConstraintForm();
     if (siblings.length === 0) return false;
 
     siblings.forEach(sc => {
@@ -1259,6 +1278,11 @@ function editHandConstraint(id) {
     const isOrVariant = c.operator === 'OR';
     const gid = c.groupId || defaultGroupId();
 
+    const candidates = isOrVariant ? [c] : constraints.filter(x => x.type === 'hand' && x.operator !== 'OR' && (x.groupId || defaultGroupId()) === gid);
+    if (!editableHandSiblings(candidates).includes(c)) {
+        alert('Cette contrainte ne peut pas être modifiée dans le formulaire simple. Elle est conservée.');
+        return;
+    }
     // Si la contrainte d'origine était une variante OU, on préserve ce statut pour la ressauvegarde
     pendingOrTarget = isOrVariant ? { type: 'hand', position: c.position } : null;
 
@@ -1266,7 +1290,11 @@ function editHandConstraint(id) {
     // actuellement actif si l'utilisateur a changé d'onglet entre-temps.
     activeGroupId = gid;
 
-    loadHandConstraintsGroupIntoForm(gid, isOrVariant ? [c] : null);
+    if (!loadHandConstraintsGroupIntoForm(gid, isOrVariant ? [c] : null)) {
+        pendingOrTarget = null;
+        alert('Ces contraintes ne peuvent pas être modifiées dans le formulaire simple. Elles sont conservées ; utilisez les boutons Supprimer ou Séquence d’enchères pour les remplacer explicitement.');
+        return;
+    }
 
     openHandConstraintsModal();
 }
@@ -1275,34 +1303,38 @@ function editHandConstraint(id) {
 // retire de la liste (saveLineConstraints() les recréera à la sauvegarde), et permet donc
 // d'éditer en place plutôt que d'empiler des doublons potentiellement contradictoires.
 // Renvoie true si des contraintes ont été trouvées et chargées, false si le formulaire reste vide.
-function loadLineConstraintsGroupIntoForm(gid, explicitSiblings) {
-    const siblings = explicitSiblings || constraints.filter(x => x.type === 'line' && x.operator !== 'OR' && (x.groupId || defaultGroupId()) === gid);
-
+function editableLineSiblings(candidates) {
+    const simpleCandidates = candidates.filter(c => !(c.noMajorFit &&
+        (isRangeActive(c.fits?.SPADES, 13) || isRangeActive(c.fits?.HEARTS, 13))));
+    return simpleCandidates.filter(c => simpleCandidates.filter(x => x.line === c.line).length === 1);
+}
+function clearLineConstraintForm() {
     ['ns', 'ew'].forEach(line => {
-        document.getElementById(`line-${line}-hcp`).value = '';
-        document.getElementById(`line-${line}-krdelta`).value = '';
-        document.getElementById(`line-${line}-spades-fit`).value = '';
-        document.getElementById(`line-${line}-hearts-fit`).value = '';
-        document.getElementById(`line-${line}-diamonds-fit`).value = '';
-        document.getElementById(`line-${line}-clubs-fit`).value = '';
-        document.getElementById(`line-${line}-any-fit`).value = '';
+        for (const field of ['hcp', 'krdelta', 'spades-fit', 'hearts-fit', 'diamonds-fit', 'clubs-fit', 'any-fit']) {
+            clearConstraintInput(`line-${line}-${field}`);
+        }
         document.getElementById(`line-${line}-no-major-fit`).checked = false;
         toggleNoMajorFit(line);
         const hcpRadio = document.querySelector(`input[name="line-${line}-pointType"][value="hcp"]`);
         if (hcpRadio) hcpRadio.checked = true;
     });
 
+}
+function loadLineConstraintsGroupIntoForm(gid, explicitSiblings) {
+    const candidates = explicitSiblings || constraints.filter(x => x.type === 'line' && x.operator !== 'OR' && (x.groupId || defaultGroupId()) === gid);
+    const siblings = editableLineSiblings(candidates);
+    clearLineConstraintForm();
     if (siblings.length === 0) return false;
 
     siblings.forEach(sc => {
         const line = sc.line.toLowerCase();
         document.getElementById(`line-${line}-hcp`).value = rangeToInputText(sc.hcp, 40);
         document.getElementById(`line-${line}-krdelta`).value = sc.krDelta ? rangeToInputText(sc.krDelta, 20) : '';
-        document.getElementById(`line-${line}-spades-fit`).value = rangeToInputText(sc.fits.SPADES, 13);
-        document.getElementById(`line-${line}-hearts-fit`).value = rangeToInputText(sc.fits.HEARTS, 13);
-        document.getElementById(`line-${line}-diamonds-fit`).value = rangeToInputText(sc.fits.DIAMONDS, 13);
-        document.getElementById(`line-${line}-clubs-fit`).value = rangeToInputText(sc.fits.CLUBS, 13);
-        document.getElementById(`line-${line}-any-fit`).value = sc.fits.ANY ? rangeToInputText(sc.fits.ANY, 13) : '';
+        document.getElementById(`line-${line}-spades-fit`).value = rangeToInputText(sc.fits?.SPADES, 13);
+        document.getElementById(`line-${line}-hearts-fit`).value = rangeToInputText(sc.fits?.HEARTS, 13);
+        document.getElementById(`line-${line}-diamonds-fit`).value = rangeToInputText(sc.fits?.DIAMONDS, 13);
+        document.getElementById(`line-${line}-clubs-fit`).value = rangeToInputText(sc.fits?.CLUBS, 13);
+        document.getElementById(`line-${line}-any-fit`).value = rangeToInputText(sc.fits?.ANY, 13);
         document.getElementById(`line-${line}-no-major-fit`).checked = !!sc.noMajorFit;
         toggleNoMajorFit(line);
 
@@ -1326,6 +1358,11 @@ function editLineConstraint(id) {
     const isOrVariant = c.operator === 'OR';
     const gid = c.groupId || defaultGroupId();
 
+    const candidates = isOrVariant ? [c] : constraints.filter(x => x.type === 'line' && x.operator !== 'OR' && (x.groupId || defaultGroupId()) === gid);
+    if (!editableLineSiblings(candidates).includes(c)) {
+        alert('Cette contrainte ne peut pas être modifiée dans le formulaire simple. Elle est conservée.');
+        return;
+    }
     // Si la contrainte d'origine était une variante OU, on préserve ce statut pour la ressauvegarde
     pendingOrTarget = isOrVariant ? { type: 'line', line: c.line } : null;
 
@@ -1708,7 +1745,8 @@ function buildConstraintItemsHTML(items) {
             const editFn = item.kind === 'line' ? 'editLineConstraint' : 'editHandConstraint';
             const orVariantFn = item.kind === 'line' ? 'addOrVariantLine' : 'addOrVariantHand';
             const multi = item.items.length > 1;
-            const firstId = item.items[0].c.id;
+            const members = item.items.map(({ c }) => c);
+            const firstId = (item.kind === 'hand' ? editableHandSiblings(members) : editableLineSiblings(members))[0]?.id;
 
             if (!multi) {
                 // Un seul élément dans ce bloc : pas de raison d'avoir une ligne d'en-tête séparée
@@ -1724,7 +1762,7 @@ function buildConstraintItemsHTML(items) {
                             </div>
                             <div style="display:flex; gap:6px; flex-shrink:0;">
                                 <button class="btn btn-secondary" onclick="${orVariantFn}(${c.id})">🔀 OU</button>
-                                <button class="btn btn-secondary" onclick="${editFn}(${c.id})">✏️ Modifier</button>
+                                ${firstId === c.id ? `<button class="btn btn-secondary" onclick="${editFn}(${c.id})">✏️ Modifier</button>` : ''}
                                 <button class="btn btn-danger" onclick="removeConstraint(${c.id})">✕ Supprimer</button>
                             </div>
                         </div>
@@ -1747,7 +1785,7 @@ function buildConstraintItemsHTML(items) {
                             </div>
                             <div style="display:flex; gap:6px; flex-shrink:0;">
                                 <button class="btn btn-secondary" onclick="${orVariantFn}(${c.id})">🔀 OU</button>
-                                ${idx === 0 ? `<button class="btn btn-secondary" onclick="${editFn}(${firstId})">✏️ Modifier</button>` : ''}
+                                ${firstId === c.id ? `<button class="btn btn-secondary" onclick="${editFn}(${firstId})">✏️ Modifier</button>` : ''}
                                 <button class="btn btn-danger" onclick="removeConstraint(${c.id})">✕ Supprimer</button>
                             </div>
                         </div>
@@ -1778,7 +1816,7 @@ function buildConstraintItemsHTML(items) {
                             </span>
                             <div>
                                 <button class="btn btn-secondary" onclick="${orVariantFn}(${c.id})">🔀 OU</button>
-                                <button class="btn btn-secondary" onclick="${editFn}(${c.id})">✏️ Modifier</button>
+                                ${(c.type === 'line' ? editableLineSiblings([c]) : editableHandSiblings([c])).length ? `<button class="btn btn-secondary" onclick="${editFn}(${c.id})">✏️ Modifier</button>` : ''}
                                 <button class="btn btn-danger" onclick="removeConstraint(${c.id})">✕ Supprimer</button>
                             </div>
                         </div>

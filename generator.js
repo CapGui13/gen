@@ -554,92 +554,23 @@ function matchesDistribution(hand, distributionStr, suitConstraints, excludeDist
         // suitGroupResult === false : ce token ne matche pas cette main, on continue avec les autres
     }
     
-    const constrainedSuits = [];
-    for (const suit of SUITS) {
-        const sc = suitConstraints[suit];
-        if (sc.ranges || sc.min > 0 || sc.max < 13) {
-            constrainedSuits.push(suit);
+    // Les distributions classiques sont des multisets non ordonnés. Il suffit de
+    // retirer une longueur réelle pour chaque chiffre du motif ; les x représentent
+    // exactement les longueurs restantes. Les contraintes par couleur sont déjà
+    // appliquées par l'appelant, et ne modifient pas cette égalité de multisets.
+    for (const token of allowedDistributions) {
+        if (!/^[0-9x]{4}$/.test(token)) continue;
+        const remaining = handLengths.slice();
+        let valid = true;
+        for (const symbol of token) {
+            if (symbol === 'x') continue;
+            const index = remaining.indexOf(Number(symbol));
+            if (index === -1) { valid = false; break; }
+            remaining.splice(index, 1);
         }
+        if (valid) return true;
     }
-    
-    for (const dist of allowedDistributions) {
-        const pattern = dist.split('').map(c => c === 'x' ? null : parseInt(c));
-        
-        if (pattern.length !== 4) continue;
-        
-        const expandPattern = (pat) => {
-            const xIndex = pat.indexOf(null);
-            if (xIndex === -1) return [pat];
-            
-            const results = [];
-            for (let i = 0; i <= 13; i++) {
-                const newPat = [...pat];
-                newPat[xIndex] = i;
-                results.push(...expandPattern(newPat));
-            }
-            return results;
-        };
-        
-        const possibleDistributions = expandPattern(pattern);
-        
-        for (const targetLengths of possibleDistributions) {
-            if (targetLengths.reduce((a, b) => a + b, 0) !== 13) continue;
-            
-            const sortedTarget = [...targetLengths].sort((a, b) => b - a);
-            
-            if (constrainedSuits.length > 0) {
-                const actualLengths = [...handLengths];
-                const used = new Array(4).fill(false);
-                let valid = true;
-                
-                for (const suit of constrainedSuits) {
-                    const suitIdx = SUITS.indexOf(suit);
-                    const length = actualLengths[suitIdx];
-                    
-                    let found = false;
-                    for (let i = 0; i < sortedTarget.length; i++) {
-                        if (!used[i] && sortedTarget[i] === length) {
-                            used[i] = true;
-                            found = true;
-                            break;
-                        }
-                    }
-                    
-                    if (!found) {
-                        valid = false;
-                        break;
-                    }
-                }
-                
-                if (!valid) continue;
-                
-                const remainingActual = [];
-                const remainingTarget = [];
-                
-                for (let i = 0; i < 4; i++) {
-                    if (!constrainedSuits.includes(SUITS[i])) {
-                        remainingActual.push(actualLengths[i]);
-                    }
-                    if (!used[i]) {
-                        remainingTarget.push(sortedTarget[i]);
-                    }
-                }
-                
-                remainingActual.sort((a, b) => b - a);
-                remainingTarget.sort((a, b) => b - a);
-                
-                if (JSON.stringify(remainingActual) === JSON.stringify(remainingTarget)) {
-                    return true;
-                }
-            } else {
-                const sortedHandLengths = [...handLengths].sort((a, b) => b - a);
-                if (JSON.stringify(sortedHandLengths) === JSON.stringify(sortedTarget)) {
-                    return true;
-                }
-            }
-        }
-    }
-    
+
     return false;
 }
 
